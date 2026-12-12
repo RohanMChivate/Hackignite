@@ -1,0 +1,58 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: pulseguard-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-pulseguard}
+      POSTGRES_USER: ${POSTGRES_USER:-pulseguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pulseguard_secret}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pulseguard} -d ${POSTGRES_DB:-pulseguard}" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: pulseguard-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT: 4000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-pulseguard}:${POSTGRES_PASSWORD:-pulseguard_secret}@postgres:5432/${POSTGRES_DB:-pulseguard}
+      DATABASE_ADMIN_URL: postgresql://${POSTGRES_USER:-pulseguard}:${POSTGRES_PASSWORD:-pulseguard_secret}@postgres:5432/${POSTGRES_DB:-pulseguard}
+      JWT_SECRET: ${JWT_SECRET:-hackignite_ps04_dev_jwt_secret_change_in_prod}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
+      DEFAULT_ESCALATION_SECONDS: ${DEFAULT_ESCALATION_SECONDS:-20}
+      CLUSTER_RADIUS_METERS: ${CLUSTER_RADIUS_METERS:-350}
+      CLUSTER_WINDOW_SECONDS: ${CLUSTER_WINDOW_SECONDS:-300}
+    ports:
+      - "4000:4000"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: pulseguard-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      VITE_API_URL: http://localhost:4000
+      VITE_WS_URL: http://localhost:4000
+    ports:
+      - "5173:5173"
+
+volumes:
+  postgres_data:
