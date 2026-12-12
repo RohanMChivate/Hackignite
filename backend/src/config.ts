@@ -4,9 +4,8 @@ dotenv.config();
 
 export const config = {
   port: Number(process.env.PORT || 4000),
-  databaseUrl:
-    process.env.DATABASE_URL ||
-    'postgresql://pulseguard:pulseguard_secret@localhost:5432/pulseguard',
+  mongodbUri:
+    process.env.MONGODB_URI || 'mongodb://localhost:27017/pulseguard',
   jwtSecret:
     process.env.JWT_SECRET || 'hackignite_ps04_dev_jwt_secret_change_in_prod',
   corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:5173',

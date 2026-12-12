@@ -2,7 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { config } from './config.js';
-import { withServiceDb } from './db.js';
+import { col, UserDoc } from './db.js';
 
 export interface AuthUser {
   id: string;
@@ -64,42 +64,24 @@ export async function authenticateUser(
   email: string,
   password: string
 ): Promise<{ token: string; user: AuthUser } | null> {
-  return withServiceDb(async (client) => {
-    const res = await client.query<{
-      id: string;
-      email: string;
-      password_hash: string;
-      full_name: string;
-      phone: string;
-      role: 'citizen' | 'responder' | 'coordinator';
-      avatar_color: string;
-      last_lat: number | null;
-      last_lng: number | null;
-    }>(
-      `SELECT id, email, password_hash, full_name, phone, role, avatar_color, last_lat, last_lng
-       FROM users
-       WHERE LOWER(email) = LOWER($1)
-       LIMIT 1`,
-      [email]
-    );
+  const users = await col<UserDoc>('users');
+  const row = await users.findOne({ email: email.toLowerCase().trim() });
+  if (!row) return null;
 
-    if (res.rowCount === 0) return null;
-    const row = res.rows[0];
-    const ok = await bcrypt.compare(password, row.password_hash);
-    if (!ok) return null;
+  const ok = await bcrypt.compare(password, row.password_hash);
+  if (!ok) return null;
 
-    const user: AuthUser = {
-      id: row.id,
-      email: row.email,
-      fullName: row.full_name,
-      phone: row.phone,
-      role: row.role,
-      avatarColor: row.avatar_color,
-      lastLat: row.last_lat,
-      lastLng: row.last_lng,
-    };
+  const user: AuthUser = {
+    id: row.id,
+    email: row.email,
+    fullName: row.full_name,
+    phone: row.phone,
+    role: row.role,
+    avatarColor: row.avatar_color,
+    lastLat: row.last_lat,
+    lastLng: row.last_lng,
+  };
 
-    const token = signToken({ id: user.id, role: user.role, email: user.email });
-    return { token, user };
-  });
+  const token = signToken({ id: user.id, role: user.role, email: user.email });
+  return { token, user };
 }

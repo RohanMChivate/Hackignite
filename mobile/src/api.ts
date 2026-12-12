@@ -18,11 +18,11 @@ export function detectDefaultServerUrl(): string {
       ?.manifest2?.extra?.expoClient?.hostUri;
   if (hostUri) {
     const host = hostUri.split(':')[0];
-    if (host && host !== 'localhost' && host !== '127.0.0.1') {
+    if (host && host !== 'localhost' && host !== '127.0.0.1' && !host.endsWith('.exp.direct')) {
       return `http://${host}:4000`;
     }
   }
-  return 'http://192.168.1.40:4000';
+  return 'https://bumpy-results-raise.loca.lt';
 }
 
 export async function apiFetch<T>(
@@ -34,6 +34,7 @@ export async function apiFetch<T>(
   const cleanBase = baseUrl.replace(/\/+$/, '');
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'bypass-tunnel-reminder': 'true',
     ...((options.headers as Record<string, string>) || {}),
   };
   if (token) {
@@ -52,6 +53,7 @@ export function createScopedSocket(baseUrl: string, token: string): Socket {
   return io(cleanBase, {
     auth: { token },
     transports: ['websocket', 'polling'],
+    extraHeaders: { 'bypass-tunnel-reminder': 'true' },
   });
 }
 
