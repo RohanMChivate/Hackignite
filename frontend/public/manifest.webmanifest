@@ -1,0 +1,9 @@
+{
+  "name": "PulseGuard SOS Coordination",
+  "short_name": "PulseGuard",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090d16",
+  "theme_color": "#ef4444",
+  "description": "Personal Emergency SOS & Trusted Responder Coordination Prototype"
+}
