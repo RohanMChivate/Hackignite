@@ -1,12 +1,21 @@
-import { PoolClient } from 'pg';
+import { randomUUID } from 'node:crypto';
 import { config } from './config.js';
-import { withServiceDb } from './db.js';
+import {
+  AuditLogDoc,
+  col,
+  IncidentDoc,
+  ResponderAssignmentDoc,
+  SafeJourneyDoc,
+  SosSessionDoc,
+  TelemetryPointDoc,
+  TrustedContactDoc,
+  UserDoc,
+} from './db.js';
 import {
   computeBearingDegrees,
   computeCentroid,
   computeEtaSeconds,
   Coordinates,
-  formatOfflineSmsPayload,
   haversineMeters,
 } from './domain/geo.js';
 import {
@@ -42,30 +51,16 @@ export function getActiveSimTraceIds(): string[] {
   return Array.from(activeSimTraces.keys());
 }
 
-/**
- * Assigns a newly activated SOS session to an existing nearby active incident
- * or creates a new incident, then updates the incident centroid & alert count.
- */
 async function assignOrCreateIncident(
-  client: PoolClient,
   sessionId: string,
   lat: number,
   lng: number
 ): Promise<{ incidentId: string; code: string; isNew: boolean }> {
-  const activeIncRes = await client.query<{
-    id: string;
-    code: string;
-    centroid_lat: number;
-    centroid_lng: number;
-    active_alert_count: number;
-    updated_at: Date;
-  }>(
-    `SELECT id, code, centroid_lat, centroid_lng, active_alert_count, updated_at
-     FROM incidents
-     WHERE status = 'ACTIVE'`
-  );
+  const incidents = await col<IncidentDoc>('incidents');
+  const sosSessions = await col<SosSessionDoc>('sos_sessions');
 
-  const candidates: ActiveIncidentCandidate[] = activeIncRes.rows.map((r) => ({
+  const activeIncRows = await incidents.find({ status: 'ACTIVE' }).toArray();
+  const candidates: ActiveIncidentCandidate[] = activeIncRows.map((r) => ({
     id: r.id,
     centroid: { lat: r.centroid_lat, lng: r.centroid_lng },
     updatedAtMs: new Date(r.updated_at).getTime(),
@@ -86,640 +81,471 @@ async function assignOrCreateIncident(
 
   if (match) {
     incidentId = match.incidentId;
-    const matchedRow = activeIncRes.rows.find((r) => r.id === incidentId)!;
+    const matchedRow = activeIncRows.find((r) => r.id === incidentId)!;
     code = matchedRow.code;
-    await client.query(
-      `UPDATE sos_sessions SET incident_id = $1, updated_at = NOW() WHERE id = $2`,
-      [incidentId, sessionId]
-    );
   } else {
     isNew = true;
     code = `INC-${Math.floor(1000 + Math.random() * 9000)}`;
-    const ins = await client.query<{ id: string }>(
-      `INSERT INTO incidents (code, centroid_lat, centroid_lng, radius_meters, active_alert_count, status)
-       VALUES ($1, $2, $3, $4, 1, 'ACTIVE')
-       RETURNING id`,
-      [code, lat, lng, config.clusterRadiusMeters]
-    );
-    incidentId = ins.rows[0].id;
-    await client.query(
-      `UPDATE sos_sessions SET incident_id = $1, updated_at = NOW() WHERE id = $2`,
-      [incidentId, sessionId]
-    );
+    incidentId = randomUUID();
+    const now = new Date();
+    await incidents.insertOne({
+      _id: incidentId,
+      id: incidentId,
+      code,
+      centroid_lat: lat,
+      centroid_lng: lng,
+      radius_meters: config.clusterRadiusMeters,
+      active_alert_count: 1,
+      status: 'ACTIVE',
+      created_at: now,
+      updated_at: now,
+    });
   }
 
-  await refreshIncidentMetrics(client, incidentId);
+  await sosSessions.updateOne(
+    { id: sessionId },
+    { $set: { incident_id: incidentId, updated_at: new Date() } }
+  );
+
+  await refreshIncidentMetrics(incidentId);
   return { incidentId, code, isNew };
 }
 
-/**
- * Recomputes centroid, active alert count, and overall status for an incident.
- */
-export async function refreshIncidentMetrics(
-  client: PoolClient,
-  incidentId: string
-): Promise<void> {
-  const membersRes = await client.query<{
-    id: string;
-    last_lat: number | null;
-    last_lng: number | null;
-    status: string;
-  }>(
-    `SELECT id, last_lat, last_lng, status
-     FROM sos_sessions
-     WHERE incident_id = $1
-       AND status IN ('ACTIVE', 'ESCALATED', 'ACKNOWLEDGED', 'EN_ROUTE')`,
-    [incidentId]
-  );
+export async function refreshIncidentMetrics(incidentId: string): Promise<void> {
+  const sosSessions = await col<SosSessionDoc>('sos_sessions');
+  const incidents = await col<IncidentDoc>('incidents');
 
-  if (membersRes.rowCount === 0) {
-    await client.query(
-      `UPDATE incidents
-       SET active_alert_count = 0, status = 'RESOLVED', updated_at = NOW()
-       WHERE id = $1`,
-      [incidentId]
+  const activeSessions = await sosSessions
+    .find({
+      incident_id: incidentId,
+      status: { $in: ['ACTIVE', 'ESCALATED', 'ACKNOWLEDGED', 'EN_ROUTE'] },
+    })
+    .toArray();
+
+  if (activeSessions.length === 0) {
+    await incidents.updateOne(
+      { id: incidentId },
+      { $set: { active_alert_count: 0, status: 'RESOLVED', updated_at: new Date() } }
     );
     return;
   }
 
-  const coords = membersRes.rows
+  const coords: Coordinates[] = activeSessions
     .filter((r) => r.last_lat !== null && r.last_lng !== null)
     .map((r) => ({ lat: r.last_lat!, lng: r.last_lng! }));
 
-  if (coords.length > 0) {
-    const centroid = computeCentroid(coords);
-    await client.query(
-      `UPDATE incidents
-       SET centroid_lat = $1, centroid_lng = $2, active_alert_count = $3, status = 'ACTIVE', updated_at = NOW()
-       WHERE id = $4`,
-      [centroid.lat, centroid.lng, membersRes.rowCount, incidentId]
-    );
-  } else {
-    await client.query(
-      `UPDATE incidents
-       SET active_alert_count = $1, status = 'ACTIVE', updated_at = NOW()
-       WHERE id = $2`,
-      [membersRes.rowCount, incidentId]
-    );
+  const centroid = coords.length > 0 ? computeCentroid(coords) : null;
+  const update: Partial<IncidentDoc> = {
+    active_alert_count: activeSessions.length,
+    status: 'ACTIVE',
+    updated_at: new Date(),
+  };
+  if (centroid) {
+    update.centroid_lat = centroid.lat;
+    update.centroid_lng = centroid.lng;
   }
+
+  await incidents.updateOne({ id: incidentId }, { $set: update });
 }
 
-/**
- * Creates responder_assignments for a specific tier ('primary' or 'secondary').
- */
-async function createTierAssignments(
-  client: PoolClient,
-  sessionId: string,
-  ownerUserId: string,
-  ownerLat: number,
-  ownerLng: number,
-  tier: 'primary' | 'secondary'
-): Promise<
-  Array<{
-    responderUserId: string;
-    tier: 'primary' | 'secondary';
-    distanceMeters: number | null;
-    etaSeconds: number | null;
-  }>
-> {
-  const contactsRes = await client.query<{
-    contact_user_id: string;
-    last_lat: number | null;
-    last_lng: number | null;
-  }>(
-    `SELECT tc.contact_user_id, u.last_lat, u.last_lng
-     FROM trusted_contacts tc
-     JOIN users u ON u.id = tc.contact_user_id
-     WHERE tc.owner_user_id = $1 AND tc.tier = $2`,
-    [ownerUserId, tier]
+export async function activateSosSession(sessionId: string): Promise<void> {
+  const sosSessions = await col<SosSessionDoc>('sos_sessions');
+  const trustedContacts = await col<TrustedContactDoc>('trusted_contacts');
+  const assignments = await col<ResponderAssignmentDoc>('responder_assignments');
+  const auditLogs = await col<AuditLogDoc>('audit_logs');
+
+  const session = await sosSessions.findOne({ id: sessionId });
+  if (!session || session.status !== 'ARMING') return;
+
+  const now = new Date();
+  const escalateAt = new Date(now.getTime() + session.escalation_timeout_sec * 1000);
+
+  await sosSessions.updateOne(
+    { id: sessionId },
+    {
+      $set: {
+        status: 'ACTIVE',
+        escalate_at: escalateAt,
+        updated_at: now,
+      },
+    }
   );
 
-  const created: Array<{
-    responderUserId: string;
-    tier: 'primary' | 'secondary';
-    distanceMeters: number | null;
-    etaSeconds: number | null;
-  }> = [];
+  const primaryContacts = await trustedContacts
+    .find({ owner_user_id: session.user_id, tier: 'primary' })
+    .toArray();
 
-  for (const c of contactsRes.rows) {
-    let dist: number | null = null;
-    let eta: number | null = null;
-    if (c.last_lat !== null && c.last_lng !== null) {
-      dist = Math.round(
-        haversineMeters({ lat: c.last_lat, lng: c.last_lng }, { lat: ownerLat, lng: ownerLng })
-      );
-      eta = computeEtaSeconds(dist);
-    }
-
-    await client.query(
-      `INSERT INTO responder_assignments
-         (session_id, responder_user_id, tier_notified, status, responder_lat, responder_lng, distance_meters, eta_seconds)
-       VALUES ($1, $2, $3, 'NOTIFIED', $4, $5, $6, $7)
-       ON CONFLICT (session_id, responder_user_id) DO NOTHING`,
-      [sessionId, c.contact_user_id, tier, c.last_lat, c.last_lng, dist, eta]
+  for (const contact of primaryContacts) {
+    await assignments.updateOne(
+      { sos_session_id: sessionId, responder_user_id: contact.contact_user_id },
+      {
+        $setOnInsert: {
+          _id: randomUUID(),
+          id: randomUUID(),
+          sos_session_id: sessionId,
+          responder_user_id: contact.contact_user_id,
+          tier: 'primary',
+          status: 'NOTIFIED',
+          notified_at: now,
+          acknowledged_at: null,
+          en_route_at: null,
+          updated_at: now,
+        },
+      },
+      { upsert: true }
     );
+  }
 
-    created.push({
-      responderUserId: c.contact_user_id,
-      tier,
-      distanceMeters: dist,
-      etaSeconds: eta,
+  const lat = session.last_lat ?? 15.3647;
+  const lng = session.last_lng ?? 75.124;
+  const cluster = await assignOrCreateIncident(sessionId, lat, lng);
+
+  const logId = randomUUID();
+  await auditLogs.insertOne({
+    _id: logId,
+    id: logId,
+    sos_session_id: sessionId,
+    actor_user_id: session.user_id,
+    event_type: 'SOS_ACTIVATED',
+    detail: {
+      incidentId: cluster.incidentId,
+      incidentCode: cluster.code,
+      primaryCount: primaryContacts.length,
+    },
+    created_at: now,
+  });
+
+  emitToUser(session.user_id, 'sos:activated', {
+    sessionId,
+    status: 'ACTIVE',
+    escalateAt: escalateAt.toISOString(),
+    incidentCode: cluster.code,
+  });
+
+  for (const contact of primaryContacts) {
+    emitToUser(contact.contact_user_id, 'sos:alert_received', {
+      sessionId,
+      citizenId: session.user_id,
+      tier: 'primary',
+      status: 'ACTIVE',
+      lat,
+      lng,
     });
   }
 
-  return created;
+  emitToCoordinators('incident:updated', {
+    incidentId: cluster.incidentId,
+    code: cluster.code,
+  });
 }
 
-/**
- * Transitions an ARMING session into ACTIVE, clusters it into an incident,
- * and creates initial primary responder assignments.
- */
-export async function activateSosSession(
-  client: PoolClient,
-  sessionId: string
-): Promise<{
-  ownerUserId: string;
-  incidentId: string;
-  incidentCode: string;
-  notifiedResponders: string[];
-} | null> {
-  const sesRes = await client.query<{
-    id: string;
-    user_id: string;
-    status: string;
-    last_lat: number | null;
-    last_lng: number | null;
-    last_battery: number | null;
-    escalation_timeout_sec: number;
-  }>(
-    `SELECT id, user_id, status, last_lat, last_lng, last_battery, escalation_timeout_sec
-     FROM sos_sessions
-     WHERE id = $1 AND status = 'ARMING'
-     FOR UPDATE`,
-    [sessionId]
+export async function escalateSosSession(sessionId: string): Promise<void> {
+  const sosSessions = await col<SosSessionDoc>('sos_sessions');
+  const trustedContacts = await col<TrustedContactDoc>('trusted_contacts');
+  const assignments = await col<ResponderAssignmentDoc>('responder_assignments');
+  const auditLogs = await col<AuditLogDoc>('audit_logs');
+
+  const session = await sosSessions.findOne({ id: sessionId });
+  if (!session || session.status !== 'ACTIVE') return;
+
+  const now = new Date();
+  await sosSessions.updateOne(
+    { id: sessionId },
+    { $set: { status: 'ESCALATED', escalated_at: now, updated_at: now } }
   );
 
-  if (sesRes.rowCount === 0) return null;
-  const s = sesRes.rows[0];
-  const lat = s.last_lat ?? 15.3647;
-  const lng = s.last_lng ?? 75.124;
+  const secondaryContacts = await trustedContacts
+    .find({ owner_user_id: session.user_id, tier: 'secondary' })
+    .toArray();
 
-  await client.query(
-    `UPDATE sos_sessions
-     SET status = 'ACTIVE',
-         escalate_at = NOW() + ($2 * INTERVAL '1 second'),
-         updated_at = NOW()
-     WHERE id = $1`,
-    [sessionId, s.escalation_timeout_sec]
-  );
+  for (const contact of secondaryContacts) {
+    await assignments.updateOne(
+      { sos_session_id: sessionId, responder_user_id: contact.contact_user_id },
+      {
+        $setOnInsert: {
+          _id: randomUUID(),
+          id: randomUUID(),
+          sos_session_id: sessionId,
+          responder_user_id: contact.contact_user_id,
+          tier: 'secondary',
+          status: 'NOTIFIED',
+          notified_at: now,
+          acknowledged_at: null,
+          en_route_at: null,
+          updated_at: now,
+        },
+      },
+      { upsert: true }
+    );
+  }
 
-  const incident = await assignOrCreateIncident(client, sessionId, lat, lng);
-  const assigned = await createTierAssignments(
-    client,
+  const logId = randomUUID();
+  await auditLogs.insertOne({
+    _id: logId,
+    id: logId,
+    sos_session_id: sessionId,
+    actor_user_id: null,
+    event_type: 'SOS_ESCALATED',
+    detail: { secondaryCount: secondaryContacts.length },
+    created_at: now,
+  });
+
+  emitToUser(session.user_id, 'sos:escalated', {
     sessionId,
-    s.user_id,
-    lat,
-    lng,
-    'primary'
-  );
+    status: 'ESCALATED',
+    escalatedAt: now.toISOString(),
+  });
 
-  await client.query(
-    `INSERT INTO audit_logs (session_id, actor_user_id, event_type, details)
-     VALUES ($1, $2, 'SOS_ACTIVATED', $3::jsonb)`,
-    [
+  for (const contact of secondaryContacts) {
+    emitToUser(contact.contact_user_id, 'sos:alert_received', {
       sessionId,
-      s.user_id,
-      JSON.stringify({
-        incidentId: incident.incidentId,
-        incidentCode: incident.code,
-        primaryNotifiedCount: assigned.length,
-      }),
-    ]
-  );
-
-  return {
-    ownerUserId: s.user_id,
-    incidentId: incident.incidentId,
-    incidentCode: incident.code,
-    notifiedResponders: assigned.map((a) => a.responderUserId),
-  };
+      citizenId: session.user_id,
+      tier: 'secondary',
+      status: 'ESCALATED',
+      lat: session.last_lat,
+      lng: session.last_lng,
+    });
+  }
 }
 
-/**
- * Escalates an unacknowledged ACTIVE session to secondary trusted contacts.
- */
-export async function escalateSosSession(
-  client: PoolClient,
-  sessionId: string
-): Promise<{
-  ownerUserId: string;
-  incidentId: string | null;
-  secondaryResponders: string[];
-} | null> {
-  const sesRes = await client.query<{
-    id: string;
-    user_id: string;
-    incident_id: string | null;
-    status: string;
-    last_lat: number | null;
-    last_lng: number | null;
-  }>(
-    `SELECT id, user_id, incident_id, status, last_lat, last_lng
-     FROM sos_sessions
-     WHERE id = $1
-       AND status = 'ACTIVE'
-       AND escalated_at IS NULL
-     FOR UPDATE`,
-    [sessionId]
-  );
-
-  if (sesRes.rowCount === 0) return null;
-  const s = sesRes.rows[0];
-  const lat = s.last_lat ?? 15.3647;
-  const lng = s.last_lng ?? 75.124;
-
-  await client.query(
-    `UPDATE sos_sessions
-     SET status = 'ESCALATED',
-         escalated_at = NOW(),
-         updated_at = NOW()
-     WHERE id = $1`,
-    [sessionId]
-  );
-
-  const assigned = await createTierAssignments(
-    client,
-    sessionId,
-    s.user_id,
-    lat,
-    lng,
-    'secondary'
-  );
-
-  await client.query(
-    `INSERT INTO audit_logs (session_id, actor_user_id, event_type, details)
-     VALUES ($1, $2, 'SOS_ESCALATED', $3::jsonb)`,
-    [
-      sessionId,
-      s.user_id,
-      JSON.stringify({ secondaryNotifiedCount: assigned.length }),
-    ]
-  );
-
-  return {
-    ownerUserId: s.user_id,
-    incidentId: s.incident_id,
-    secondaryResponders: assigned.map((a) => a.responderUserId),
-  };
-}
-
-/**
- * Fetches authorized responders currently allowed to receive live telemetry for a session.
- */
 export async function getAuthorizedLiveReceivers(
-  client: PoolClient,
   sessionId: string
 ): Promise<string[]> {
-  const res = await client.query<{ contact_user_id: string }>(
-    `SELECT DISTINCT tc.contact_user_id
-     FROM sos_sessions s
-     JOIN trusted_contacts tc ON tc.owner_user_id = s.user_id
-     WHERE s.id = $1
-       AND s.sharing_stopped_at IS NULL
-       AND s.status IN ('ACTIVE', 'ESCALATED', 'ACKNOWLEDGED', 'EN_ROUTE')
-       AND (tc.tier = 'primary' OR (tc.tier = 'secondary' AND s.escalated_at IS NOT NULL))`,
-    [sessionId]
-  );
-  return res.rows.map((r) => r.contact_user_id);
+  const assignments = await col<ResponderAssignmentDoc>('responder_assignments');
+  const rows = await assignments
+    .find({ sos_session_id: sessionId, status: { $ne: 'RELEASED' } })
+    .toArray();
+  return rows.map((r) => r.responder_user_id);
 }
 
-/**
- * Updates distance/ETA for all responder assignments attached to a session after a GPS ping.
- */
 export async function updateAssignmentDistances(
-  client: PoolClient,
   sessionId: string,
-  userLat: number,
-  userLng: number
-): Promise<void> {
-  const rows = await client.query<{
-    id: string;
-    responder_lat: number | null;
-    responder_lng: number | null;
-  }>(
-    `SELECT id, responder_lat, responder_lng
-     FROM responder_assignments
-     WHERE session_id = $1 AND status <> 'RESOLVED'`,
-    [sessionId]
-  );
+  citizenLat: number,
+  citizenLng: number
+): Promise<Array<{ responderId: string; distanceMeters: number; etaSeconds: number; bearingDeg: number }>> {
+  const assignments = await col<ResponderAssignmentDoc>('responder_assignments');
+  const users = await col<UserDoc>('users');
 
-  for (const r of rows.rows) {
-    if (r.responder_lat !== null && r.responder_lng !== null) {
-      const dist = Math.round(
-        haversineMeters(
-          { lat: r.responder_lat, lng: r.responder_lng },
-          { lat: userLat, lng: userLng }
-        )
-      );
-      const eta = computeEtaSeconds(dist);
-      await client.query(
-        `UPDATE responder_assignments
-         SET distance_meters = $1, eta_seconds = $2, updated_at = NOW()
-         WHERE id = $3`,
-        [dist, eta, r.id]
-      );
-    }
+  const rows = await assignments
+    .find({ sos_session_id: sessionId, status: { $ne: 'RELEASED' } })
+    .toArray();
+
+  const results: Array<{
+    responderId: string;
+    distanceMeters: number;
+    etaSeconds: number;
+    bearingDeg: number;
+  }> = [];
+
+  for (const r of rows) {
+    const u = await users.findOne({ id: r.responder_user_id });
+    if (!u || u.last_lat === null || u.last_lng === null) continue;
+    const distanceMeters = Math.round(
+      haversineMeters({ lat: u.last_lat, lng: u.last_lng }, { lat: citizenLat, lng: citizenLng })
+    );
+    const etaSeconds = computeEtaSeconds(distanceMeters, 4.5);
+    const bearingDeg = computeBearingDegrees(
+      { lat: u.last_lat, lng: u.last_lng },
+      { lat: citizenLat, lng: citizenLng }
+    );
+    results.push({
+      responderId: r.responder_user_id,
+      distanceMeters,
+      etaSeconds,
+      bearingDeg,
+    });
   }
+  return results;
 }
 
-async function runWorkerTick(): Promise<void> {
-  const notifications: Array<{ userId: string; event: string; payload: unknown }> = [];
-  let notifyCoordinator = false;
+async function processTimers(): Promise<void> {
+  const sosSessions = await col<SosSessionDoc>('sos_sessions');
+  const journeys = await col<SafeJourneyDoc>('safe_journeys');
+  const users = await col<UserDoc>('users');
+  const auditLogs = await col<AuditLogDoc>('audit_logs');
+  const now = new Date();
 
-  try {
-    await withServiceDb(async (client) => {
-      // 1. Activate expired ARMING sessions
-      const armingRes = await client.query<{ id: string }>(
-        `SELECT id FROM sos_sessions
-         WHERE status = 'ARMING' AND arming_expires_at <= NOW()`
-      );
-      for (const row of armingRes.rows) {
-        const res = await activateSosSession(client, row.id);
-        if (res) {
-          notifyCoordinator = true;
-          notifications.push({
-            userId: res.ownerUserId,
-            event: 'sos:updated',
-            payload: { sessionId: row.id, status: 'ACTIVE', incidentCode: res.incidentCode },
-          });
-          for (const respId of res.notifiedResponders) {
-            notifications.push({
-              userId: respId,
-              event: 'responder:alert',
-              payload: {
-                sessionId: row.id,
-                incidentId: res.incidentId,
-                incidentCode: res.incidentCode,
-                tier: 'primary',
-              },
-            });
-          }
-        }
-      }
+  // 1. Activate ARMING sessions whose 5s cancel guard expired
+  const armingDue = await sosSessions
+    .find({ status: 'ARMING', arming_expires_at: { $lte: now } })
+    .toArray();
+  for (const s of armingDue) {
+    await activateSosSession(s.id);
+  }
 
-      // 2. Escalate unacknowledged ACTIVE sessions
-      const escalateRes = await client.query<{ id: string }>(
-        `SELECT id FROM sos_sessions
-         WHERE status = 'ACTIVE'
-           AND escalated_at IS NULL
-           AND escalate_at IS NOT NULL
-           AND escalate_at <= NOW()`
-      );
-      for (const row of escalateRes.rows) {
-        const res = await escalateSosSession(client, row.id);
-        if (res) {
-          notifyCoordinator = true;
-          notifications.push({
-            userId: res.ownerUserId,
-            event: 'sos:updated',
-            payload: { sessionId: row.id, status: 'ESCALATED' },
-          });
-          for (const respId of res.secondaryResponders) {
-            notifications.push({
-              userId: respId,
-              event: 'responder:alert',
-              payload: {
-                sessionId: row.id,
-                incidentId: res.incidentId,
-                tier: 'secondary',
-                escalated: true,
-              },
-            });
-          }
-        }
-      }
+  // 2. Escalate ACTIVE sessions whose timeout expired
+  const escalateDue = await sosSessions
+    .find({ status: 'ACTIVE', escalate_at: { $lte: now } })
+    .toArray();
+  for (const s of escalateDue) {
+    await escalateSosSession(s.id);
+  }
 
-      // 3. Auto-trigger SOS for expired Safe-Journey check-in timers
-      const journeyRes = await client.query<{
-        id: string;
-        user_id: string;
-        destination_label: string;
-        last_lat: number | null;
-        last_lng: number | null;
-        last_battery: number | null;
-      }>(
-        `SELECT sj.id, sj.user_id, sj.destination_label,
-                COALESCE(sj.last_lat, u.last_lat, 15.3647) AS last_lat,
-                COALESCE(sj.last_lng, u.last_lng, 75.1240) AS last_lng,
-                COALESCE(sj.last_battery, 80) AS last_battery,
-                u.full_name
-         FROM safe_journeys sj
-         JOIN users u ON u.id = sj.user_id
-         WHERE sj.status = 'ACTIVE' AND sj.due_at <= NOW()
-         FOR UPDATE OF sj`
-      );
+  // 3. Auto-trigger SOS for expired Safe Journeys
+  const expiredJourneys = await journeys
+    .find({ status: 'ACTIVE', expires_at: { $lte: now } })
+    .toArray();
 
-      for (const j of journeyRes.rows as Array<{
-        id: string;
-        user_id: string;
-        destination_label: string;
-        last_lat: number;
-        last_lng: number;
-        last_battery: number;
-        full_name: string;
-      }>) {
-        const smsPayload = formatOfflineSmsPayload({
-          userName: j.full_name,
-          lat: j.last_lat,
-          lng: j.last_lng,
-          batteryPct: j.last_battery,
-          timestampIso: new Date().toISOString(),
-          sessionCode: 'JRN',
-        });
+  for (const j of expiredJourneys) {
+    await journeys.updateOne(
+      { id: j.id },
+      { $set: { status: 'EXPIRED_SOS', updated_at: now } }
+    );
 
-        const ins = await client.query<{ id: string }>(
-          `INSERT INTO sos_sessions
-             (user_id, status, trigger_source, escalation_timeout_sec, arming_expires_at,
-              last_lat, last_lng, last_battery, last_speed_mps, last_heading_deg, offline_sms_payload)
-           VALUES ($1, 'ARMING', 'JOURNEY_TIMER', $2, NOW(), $3, $4, $5, 0, 0, $6)
-           RETURNING id`,
-          [
-            j.user_id,
-            config.defaultEscalationSeconds,
-            j.last_lat,
-            j.last_lng,
-            j.last_battery,
-            smsPayload,
-          ]
-        );
-        const sessionId = ins.rows[0].id;
+    const existingSos = await sosSessions.findOne({
+      user_id: j.user_id,
+      status: { $in: ['ARMING', 'ACTIVE', 'ESCALATED', 'ACKNOWLEDGED', 'EN_ROUTE'] },
+    });
+    if (existingSos) continue;
 
-        await client.query(
-          `INSERT INTO telemetry_points (session_id, lat, lng, battery_pct, speed_mps, heading_deg)
-           VALUES ($1, $2, $3, $4, 0, 0)`,
-          [sessionId, j.last_lat, j.last_lng, j.last_battery]
-        );
+    const u = await users.findOne({ id: j.user_id });
+    const lat = j.last_lat ?? u?.last_lat ?? 15.3647;
+    const lng = j.last_lng ?? u?.last_lng ?? 75.124;
 
-        await client.query(
-          `UPDATE safe_journeys
-           SET status = 'TRIGGERED_SOS', triggered_session_id = $1, updated_at = NOW()
-           WHERE id = $2`,
-          [sessionId, j.id]
-        );
-
-        const activated = await activateSosSession(client, sessionId);
-        if (activated) {
-          notifyCoordinator = true;
-          notifications.push({
-            userId: activated.ownerUserId,
-            event: 'sos:updated',
-            payload: {
-              sessionId,
-              status: 'ACTIVE',
-              triggerSource: 'JOURNEY_TIMER',
-              destinationLabel: j.destination_label,
-            },
-          });
-          for (const respId of activated.notifiedResponders) {
-            notifications.push({
-              userId: respId,
-              event: 'responder:alert',
-              payload: {
-                sessionId,
-                incidentId: activated.incidentId,
-                incidentCode: activated.incidentCode,
-                tier: 'primary',
-              },
-            });
-          }
-        }
-      }
-
-      // 4. Advance any simulated movement traces
-      for (const [sessionId, trace] of activeSimTraces.entries()) {
-        const sCheck = await client.query<{
-          status: string;
-          sharing_stopped_at: Date | null;
-          incident_id: string | null;
-          last_lat: number | null;
-          last_lng: number | null;
-          full_name: string;
-        }>(
-          `SELECT s.status, s.sharing_stopped_at, s.incident_id, s.last_lat, s.last_lng, u.full_name
-           FROM sos_sessions s
-           JOIN users u ON u.id = s.user_id
-           WHERE s.id = $1`,
-          [sessionId]
-        );
-
-        if (
-          sCheck.rowCount === 0 ||
-          sCheck.rows[0].sharing_stopped_at !== null ||
-          !['ACTIVE', 'ESCALATED', 'ACKNOWLEDGED', 'EN_ROUTE'].includes(sCheck.rows[0].status)
-        ) {
-          activeSimTraces.delete(sessionId);
-          continue;
-        }
-
-        const nextIdx = (trace.waypointIndex + 1) % trace.waypoints.length;
-        const prev = trace.waypoints[trace.waypointIndex];
-        const next = trace.waypoints[nextIdx];
-        const heading = Math.round(computeBearingDegrees(prev, next));
-        trace.waypointIndex = nextIdx;
-        trace.batteryPct = Math.max(5, trace.batteryPct - 1);
-
-        const smsPayload = formatOfflineSmsPayload({
-          userName: sCheck.rows[0].full_name,
-          lat: next.lat,
-          lng: next.lng,
-          batteryPct: trace.batteryPct,
-          timestampIso: new Date().toISOString(),
-          sessionCode: sessionId.slice(0, 4).toUpperCase(),
-        });
-
-        await client.query(
-          `INSERT INTO telemetry_points (session_id, lat, lng, battery_pct, speed_mps, heading_deg)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [sessionId, next.lat, next.lng, trace.batteryPct, trace.speedMps, heading]
-        );
-
-        await client.query(
-          `UPDATE sos_sessions
-           SET last_lat = $1, last_lng = $2, last_battery = $3,
-               last_speed_mps = $4, last_heading_deg = $5,
-               offline_sms_payload = $6, updated_at = NOW()
-           WHERE id = $7`,
-          [
-            next.lat,
-            next.lng,
-            trace.batteryPct,
-            trace.speedMps,
-            heading,
-            smsPayload,
-            sessionId,
-          ]
-        );
-
-        await updateAssignmentDistances(client, sessionId, next.lat, next.lng);
-
-        if (sCheck.rows[0].incident_id) {
-          await refreshIncidentMetrics(client, sCheck.rows[0].incident_id);
-          notifyCoordinator = true;
-        }
-
-        const receivers = await getAuthorizedLiveReceivers(client, sessionId);
-        notifications.push({
-          userId: trace.userId,
-          event: 'telemetry:update',
-          payload: {
-            sessionId,
-            lat: next.lat,
-            lng: next.lng,
-            batteryPct: trace.batteryPct,
-            speedMps: trace.speedMps,
-            headingDeg: heading,
-          },
-        });
-        for (const rId of receivers) {
-          notifications.push({
-            userId: rId,
-            event: 'telemetry:update',
-            payload: {
-              sessionId,
-              lat: next.lat,
-              lng: next.lng,
-              batteryPct: trace.batteryPct,
-              speedMps: trace.speedMps,
-              headingDeg: heading,
-            },
-          });
-        }
-      }
+    const sessionId = randomUUID();
+    await sosSessions.insertOne({
+      _id: sessionId,
+      id: sessionId,
+      user_id: j.user_id,
+      incident_id: null,
+      status: 'ARMING',
+      trigger_source: 'JOURNEY_TIMER',
+      escalation_timeout_sec: config.defaultEscalationSeconds,
+      arming_expires_at: now,
+      escalate_at: null,
+      escalated_at: null,
+      acknowledged_at: null,
+      en_route_at: null,
+      resolved_at: null,
+      cancelled_at: null,
+      sharing_stopped_at: null,
+      last_lat: lat,
+      last_lng: lng,
+      last_battery_pct: 78,
+      created_at: now,
+      updated_at: now,
     });
 
-    for (const n of notifications) {
-      emitToUser(n.userId, n.event, n.payload);
-    }
-    if (notifyCoordinator) {
-      emitToCoordinators('incidents:updated', { ts: Date.now() });
-    }
-  } catch (err) {
-    console.error('[WorkerTickError]', err);
+    const logId = randomUUID();
+    await auditLogs.insertOne({
+      _id: logId,
+      id: logId,
+      sos_session_id: sessionId,
+      actor_user_id: j.user_id,
+      event_type: 'JOURNEY_EXPIRED_SOS',
+      detail: { journeyId: j.id, destination: j.destination_label },
+      created_at: now,
+    });
+
+    await activateSosSession(sessionId);
   }
 }
 
-let workerTimer: NodeJS.Timeout | null = null;
+async function processSimulations(): Promise<void> {
+  if (activeSimTraces.size === 0) return;
+  const sosSessions = await col<SosSessionDoc>('sos_sessions');
+  const telemetry = await col<TelemetryPointDoc>('telemetry_points');
+  const users = await col<UserDoc>('users');
+
+  for (const [sessionId, trace] of activeSimTraces.entries()) {
+    const session = await sosSessions.findOne({ id: sessionId });
+    if (
+      !session ||
+      ['RESOLVED', 'CANCELLED'].includes(session.status) ||
+      session.sharing_stopped_at !== null
+    ) {
+      activeSimTraces.delete(sessionId);
+      continue;
+    }
+
+    const pt = trace.waypoints[trace.waypointIndex % trace.waypoints.length];
+    trace.waypointIndex += 1;
+    trace.batteryPct = Math.max(5, trace.batteryPct - 1);
+    const now = new Date();
+
+    const tpId = randomUUID();
+    await telemetry.insertOne({
+      _id: tpId,
+      id: tpId,
+      sos_session_id: sessionId,
+      user_id: trace.userId,
+      lat: pt.lat,
+      lng: pt.lng,
+      accuracy_m: 6,
+      battery_pct: trace.batteryPct,
+      is_simulated: true,
+      recorded_at: now,
+    });
+
+    await sosSessions.updateOne(
+      { id: sessionId },
+      {
+        $set: {
+          last_lat: pt.lat,
+          last_lng: pt.lng,
+          last_battery_pct: trace.batteryPct,
+          updated_at: now,
+        },
+      }
+    );
+
+    await users.updateOne(
+      { id: trace.userId },
+      { $set: { last_lat: pt.lat, last_lng: pt.lng } }
+    );
+
+    if (session.incident_id) {
+      await refreshIncidentMetrics(session.incident_id);
+      emitToCoordinators('incident:updated', { incidentId: session.incident_id });
+    }
+
+    const receivers = await getAuthorizedLiveReceivers(sessionId);
+    const distances = await updateAssignmentDistances(sessionId, pt.lat, pt.lng);
+
+    emitToUser(trace.userId, 'telemetry:update', {
+      sessionId,
+      lat: pt.lat,
+      lng: pt.lng,
+      batteryPct: trace.batteryPct,
+      recordedAt: now.toISOString(),
+    });
+
+    for (const rId of receivers) {
+      const dist = distances.find((d) => d.responderId === rId);
+      emitToUser(rId, 'telemetry:update', {
+        sessionId,
+        lat: pt.lat,
+        lng: pt.lng,
+        batteryPct: trace.batteryPct,
+        distanceMeters: dist?.distanceMeters,
+        etaSeconds: dist?.etaSeconds,
+        bearingDeg: dist?.bearingDeg,
+        recordedAt: now.toISOString(),
+      });
+    }
+  }
+}
+
+let timerHandle: NodeJS.Timeout | null = null;
+let simHandle: NodeJS.Timeout | null = null;
 
 export function startBackgroundWorker(): void {
-  if (workerTimer) return;
-  workerTimer = setInterval(() => {
-    void runWorkerTick();
-  }, 1500);
+  if (timerHandle) return;
+  timerHandle = setInterval(() => {
+    void processTimers().catch((err) => console.error('[worker:timers]', err));
+  }, 1000);
+  simHandle = setInterval(() => {
+    void processSimulations().catch((err) => console.error('[worker:sim]', err));
+  }, 2500);
 }
 
 export function stopBackgroundWorker(): void {
-  if (workerTimer) {
-    clearInterval(workerTimer);
-    workerTimer = null;
+  if (timerHandle) {
+    clearInterval(timerHandle);
+    timerHandle = null;
+  }
+  if (simHandle) {
+    clearInterval(simHandle);
+    simHandle = null;
   }
 }

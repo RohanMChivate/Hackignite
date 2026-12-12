@@ -54,7 +54,19 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       const savedUrl = await AsyncStorage.getItem('pg_server_url');
-      if (savedUrl) setServerUrl(savedUrl);
+      if (
+        savedUrl &&
+        savedUrl !== 'http://192.168.1.34:4000' &&
+        savedUrl !== 'http://192.168.1.40:4000' &&
+        savedUrl !== 'https://light-sites-float.loca.lt' &&
+        savedUrl !== 'https://84826b373fedee.app.lhr.life' &&
+        savedUrl !== 'https://3a9bc0d72eb21b.app.lhr.life' &&
+        savedUrl !== 'https://1e738f631cc4cb.app.lhr.life' &&
+        savedUrl !== 'https://34d77152f4b01a.app.lhr.life' &&
+        savedUrl !== 'https://9afe7679433dfe.app.lhr.life'
+      ) {
+        setServerUrl(savedUrl);
+      }
       const savedToken = await AsyncStorage.getItem('pg_token');
       if (savedToken) setToken(savedToken);
     })();
@@ -199,7 +211,7 @@ export default function App() {
               value={serverUrl}
               onChangeText={setServerUrl}
               autoCapitalize="none"
-              placeholder="http://192.168.1.40:4000"
+              placeholder="https://bumpy-results-raise.loca.lt"
               placeholderTextColor="#64748b"
               style={styles.input}
             />

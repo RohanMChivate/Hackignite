@@ -1,21 +1,32 @@
 import { Router, Response } from 'express';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { AuthenticatedRequest, authenticateUser, requireAuth } from '../auth.js';
+import { authenticateUser, AuthenticatedRequest, requireAuth } from '../auth.js';
 import { config } from '../config.js';
-import { withServiceDb, withUserRlsContext } from '../db.js';
 import {
+  AuditLogDoc,
+  col,
+  ExternalContactDoc,
+  IncidentDoc,
+  ResponderAssignmentDoc,
+  SafeJourneyDoc,
+  SosSessionDoc,
+  TelemetryPointDoc,
+  TrustedContactDoc,
+  UserDoc,
+} from '../db.js';
+import {
+  computeBearingDegrees,
   computeEtaSeconds,
   formatOfflineSmsPayload,
   haversineMeters,
 } from '../domain/geo.js';
-import {
-  deriveAggregateSessionStatus,
-  ResponderActionStatus,
-  SosStatus,
-} from '../domain/stateMachine.js';
+import { canCancelArmingSession } from '../domain/stateMachine.js';
 import { emitToCoordinators, emitToUser } from '../realtime.js';
 import {
+  activateSosSession,
   clearAllSimTraces,
+  escalateSosSession,
   getAuthorizedLiveReceivers,
   refreshIncidentMetrics,
   registerSimTrace,
@@ -31,30 +42,23 @@ apiRouter.get('/health', (_req, res) => {
 
 apiRouter.get('/auth/demo-accounts', async (_req, res) => {
   try {
-    const accounts = await withServiceDb(async (client) => {
-      const r = await client.query<{
-        id: string;
-        email: string;
-        full_name: string;
-        role: string;
-        avatar_color: string;
-      }>(
-        `SELECT id, email, full_name, role, avatar_color
-         FROM users
-         ORDER BY role ASC, full_name ASC`
-      );
-      return r.rows.map((u) => ({
-        id: u.id,
-        email: u.email,
-        fullName: u.full_name,
-        role: u.role,
-        avatarColor: u.avatar_color,
-      }));
+    const users = await col<UserDoc>('users');
+    const rows = await users
+      .find({}, { projection: { id: 1, email: 1, full_name: 1, role: 1, avatar_color: 1, phone: 1 } })
+      .sort({ role: 1, full_name: 1 })
+      .toArray();
+    res.json({
+      accounts: rows.map((r) => ({
+        id: r.id,
+        email: r.email,
+        fullName: r.full_name,
+        role: r.role,
+        avatarColor: r.avatar_color,
+        phone: r.phone,
+      })),
     });
-    res.json({ accounts });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to load demo accounts' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
@@ -66,1387 +70,1070 @@ const loginSchema = z.object({
 apiRouter.post('/auth/login', async (req, res) => {
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid credentials format' });
+    res.status(400).json({ error: 'Invalid login payload' });
     return;
   }
-  try {
-    const auth = await authenticateUser(parsed.data.email, parsed.data.password);
-    if (!auth) {
-      res.status(401).json({ error: 'Invalid email or password' });
-      return;
-    }
-    res.json(auth);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Login failed' });
+  const result = await authenticateUser(parsed.data.email, parsed.data.password);
+  if (!result) {
+    res.status(401).json({ error: 'Invalid email or password' });
+    return;
   }
+  res.json(result);
 });
 
 apiRouter.get('/me', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const u = req.user!;
   try {
-    const data = await withUserRlsContext(u.sub, u.role, async (client) => {
-      const userRes = await client.query<{
-        id: string;
-        email: string;
-        full_name: string;
-        phone: string;
-        role: string;
-        avatar_color: string;
-        last_lat: number | null;
-        last_lng: number | null;
-      }>(
-        `SELECT id, email, full_name, phone, role, avatar_color, last_lat, last_lng
-         FROM users WHERE id = $1`,
-        [u.sub]
-      );
+    const userId = req.user!.sub;
+    const users = await col<UserDoc>('users');
+    const trustedContacts = await col<TrustedContactDoc>('trusted_contacts');
+    const externalContacts = await col<ExternalContactDoc>('external_contacts');
 
-      const contactsRes = await client.query<{
-        id: string;
-        contact_user_id: string;
-        tier: 'primary' | 'secondary';
-        relationship: string;
-        full_name: string;
-        email: string;
-        phone: string;
-        avatar_color: string;
-      }>(
-        `SELECT tc.id, tc.contact_user_id, tc.tier, tc.relationship,
-                cu.full_name, cu.email, COALESCE(tc.override_phone, cu.phone) AS phone, cu.avatar_color
-         FROM trusted_contacts tc
-         JOIN users cu ON cu.id = tc.contact_user_id
-         WHERE tc.owner_user_id = $1
-         ORDER BY tc.tier ASC, cu.full_name ASC`,
-        [u.sub]
-      );
+    const u = await users.findOne({ id: userId });
+    if (!u) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
 
-      const externalRes = await client.query<{
-        id: string;
-        full_name: string;
-        phone: string;
-        tier: 'primary' | 'secondary';
-        relationship: string;
-      }>(
-        `SELECT id, full_name, phone, tier, relationship
-         FROM external_contacts
-         WHERE owner_user_id = $1
-         ORDER BY tier ASC, full_name ASC`,
-        [u.sub]
-      );
+    const tcRows = await trustedContacts.find({ owner_user_id: userId }).toArray();
+    const contactUserIds = tcRows.map((c) => c.contact_user_id);
+    const contactUsers = await users.find({ id: { $in: contactUserIds } }).toArray();
+    const userMap = new Map(contactUsers.map((cu) => [cu.id, cu]));
 
-      return {
-        user: userRes.rows[0]
-          ? {
-              id: userRes.rows[0].id,
-              email: userRes.rows[0].email,
-              fullName: userRes.rows[0].full_name,
-              phone: userRes.rows[0].phone,
-              role: userRes.rows[0].role,
-              avatarColor: userRes.rows[0].avatar_color,
-              lastLat: userRes.rows[0].last_lat,
-              lastLng: userRes.rows[0].last_lng,
-            }
-          : null,
-        trustedContacts: contactsRes.rows.map((c) => ({
-          id: c.id,
-          contactUserId: c.contact_user_id,
-          tier: c.tier,
-          relationship: c.relationship,
-          fullName: c.full_name,
-          email: c.email,
-          phone: c.phone,
-          avatarColor: c.avatar_color,
-        })),
-        externalContacts: externalRes.rows.map((e) => ({
-          id: e.id,
-          fullName: e.full_name,
-          phone: e.phone,
-          tier: e.tier,
-          relationship: e.relationship,
-        })),
-      };
+    const contacts = tcRows
+      .map((tc) => {
+        const cu = userMap.get(tc.contact_user_id);
+        if (!cu) return null;
+        return {
+          id: tc.id,
+          contactUserId: tc.contact_user_id,
+          tier: tc.tier,
+          relationship: tc.relationship,
+          fullName: cu.full_name,
+          email: cu.email,
+          phone: tc.override_phone || cu.phone,
+          overridePhone: tc.override_phone,
+          avatarColor: cu.avatar_color,
+        };
+      })
+      .filter((c): c is NonNullable<typeof c> => c !== null)
+      .sort((a, b) => a.tier.localeCompare(b.tier) || a.fullName.localeCompare(b.fullName));
+
+    const extRows = await externalContacts
+      .find({ owner_user_id: userId })
+      .sort({ tier: 1, created_at: -1 })
+      .toArray();
+
+    res.json({
+      user: {
+        id: u.id,
+        email: u.email,
+        fullName: u.full_name,
+        phone: u.phone,
+        role: u.role,
+        avatarColor: u.avatar_color,
+        lastLat: u.last_lat,
+        lastLng: u.last_lng,
+      },
+      trustedContacts: contacts,
+      externalContacts: extRows.map((e) => ({
+        id: e.id,
+        fullName: e.full_name,
+        phone: e.phone,
+        tier: e.tier,
+        relationship: e.relationship,
+        createdAt: e.created_at,
+      })),
     });
-    res.json(data);
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to load profile' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
 apiRouter.get('/users/directory', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const u = req.user!;
   try {
-    const users = await withUserRlsContext(u.sub, u.role, async (client) => {
-      const r = await client.query<{
-        id: string;
-        full_name: string;
-        email: string;
-        role: string;
-        avatar_color: string;
-      }>(
-        `SELECT id, full_name, email, role, avatar_color
-         FROM users
-         WHERE id <> $1
-         ORDER BY full_name ASC`,
-        [u.sub]
-      );
-      return r.rows.map((row) => ({
-        id: row.id,
-        fullName: row.full_name,
-        email: row.email,
-        role: row.role,
-        avatarColor: row.avatar_color,
-      }));
+    const users = await col<UserDoc>('users');
+    const rows = await users
+      .find({ id: { $ne: req.user!.sub } })
+      .sort({ full_name: 1 })
+      .toArray();
+    res.json({
+      users: rows.map((u) => ({
+        id: u.id,
+        email: u.email,
+        fullName: u.full_name,
+        role: u.role,
+        phone: u.phone,
+        avatarColor: u.avatar_color,
+      })),
     });
-    res.json({ users });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to load directory' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
 const contactSchema = z.object({
   contactUserId: z.string().uuid(),
   tier: z.enum(['primary', 'secondary']),
-  relationship: z.string().min(1).max(60),
-  overridePhone: z.string().min(5).max(25).optional(),
+  relationship: z.string().min(1).max(80).default('Trusted Contact'),
+  overridePhone: z.string().max(30).optional().nullable(),
 });
 
 apiRouter.post('/contacts', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const u = req.user!;
   const parsed = contactSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid contact payload' });
     return;
   }
+  const userId = req.user!.sub;
+  if (parsed.data.contactUserId === userId) {
+    res.status(400).json({ error: 'Cannot add yourself as a trusted contact' });
+    return;
+  }
+
   try {
-    const contact = await withUserRlsContext(u.sub, u.role, async (client) => {
-      const r = await client.query<{
-        id: string;
-        contact_user_id: string;
-        tier: string;
-        relationship: string;
-        override_phone: string | null;
-      }>(
-        `INSERT INTO trusted_contacts (owner_user_id, contact_user_id, tier, relationship, override_phone)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (owner_user_id, contact_user_id)
-         DO UPDATE SET tier = EXCLUDED.tier,
-                       relationship = EXCLUDED.relationship,
-                       override_phone = COALESCE(EXCLUDED.override_phone, trusted_contacts.override_phone)
-         RETURNING id, contact_user_id, tier, relationship, override_phone`,
-        [
-          u.sub,
-          parsed.data.contactUserId,
-          parsed.data.tier,
-          parsed.data.relationship,
-          parsed.data.overridePhone ?? null,
-        ]
-      );
-      return r.rows[0];
-    });
-    res.status(201).json({ contact });
+    const trustedContacts = await col<TrustedContactDoc>('trusted_contacts');
+    const id = randomUUID();
+    await trustedContacts.updateOne(
+      { owner_user_id: userId, contact_user_id: parsed.data.contactUserId },
+      {
+        $set: {
+          tier: parsed.data.tier,
+          relationship: parsed.data.relationship,
+          override_phone: parsed.data.overridePhone || null,
+        },
+        $setOnInsert: {
+          _id: id,
+          id,
+          owner_user_id: userId,
+          contact_user_id: parsed.data.contactUserId,
+          created_at: new Date(),
+        },
+      },
+      { upsert: true }
+    );
+    res.status(201).json({ ok: true });
   } catch (err) {
-    console.error(err);
-    res.status(400).json({ error: 'Could not save trusted contact' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
 const externalContactSchema = z.object({
   fullName: z.string().min(1).max(80),
-  phone: z.string().min(5).max(25),
-  tier: z.enum(['primary', 'secondary']),
-  relationship: z.string().min(1).max(60).default('Phone Contact'),
+  phone: z.string().min(5).max(30),
+  tier: z.enum(['primary', 'secondary']).default('primary'),
+  relationship: z.string().min(1).max(80).default('Trusted Contact'),
 });
 
 apiRouter.post('/external-contacts', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const u = req.user!;
   const parsed = externalContactSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid phone contact payload' });
+    res.status(400).json({ error: 'Invalid external contact payload' });
     return;
   }
   try {
-    const contact = await withUserRlsContext(u.sub, u.role, async (client) => {
-      const r = await client.query<{
-        id: string;
-        full_name: string;
-        phone: string;
-        tier: string;
-        relationship: string;
-      }>(
-        `INSERT INTO external_contacts (owner_user_id, full_name, phone, tier, relationship)
-         VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, full_name, phone, tier, relationship`,
-        [
-          u.sub,
-          parsed.data.fullName,
-          parsed.data.phone,
-          parsed.data.tier,
-          parsed.data.relationship,
-        ]
-      );
-      return r.rows[0];
+    const externalContacts = await col<ExternalContactDoc>('external_contacts');
+    const id = randomUUID();
+    const doc: ExternalContactDoc = {
+      _id: id,
+      id,
+      owner_user_id: req.user!.sub,
+      full_name: parsed.data.fullName.trim(),
+      phone: parsed.data.phone.trim(),
+      tier: parsed.data.tier,
+      relationship: parsed.data.relationship.trim(),
+      created_at: new Date(),
+    };
+    await externalContacts.insertOne(doc);
+    res.status(201).json({
+      contact: {
+        id: doc.id,
+        fullName: doc.full_name,
+        phone: doc.phone,
+        tier: doc.tier,
+        relationship: doc.relationship,
+        createdAt: doc.created_at,
+      },
     });
-    res.status(201).json({ contact });
   } catch (err) {
-    console.error(err);
-    res.status(400).json({ error: 'Could not save phone contact' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
 apiRouter.delete('/external-contacts/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const u = req.user!;
   try {
-    await withUserRlsContext(u.sub, u.role, async (client) => {
-      await client.query(
-        `DELETE FROM external_contacts WHERE id = $1 AND owner_user_id = $2`,
-        [req.params.id, u.sub]
-      );
-    });
+    const externalContacts = await col<ExternalContactDoc>('external_contacts');
+    await externalContacts.deleteOne({ id: String(req.params.id), owner_user_id: req.user!.sub });
     res.json({ ok: true });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to remove phone contact' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
 apiRouter.delete('/contacts/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const u = req.user!;
   try {
-    await withUserRlsContext(u.sub, u.role, async (client) => {
-      await client.query(
-        `DELETE FROM trusted_contacts WHERE id = $1 AND owner_user_id = $2`,
-        [req.params.id, u.sub]
-      );
-    });
+    const trustedContacts = await col<TrustedContactDoc>('trusted_contacts');
+    await trustedContacts.deleteOne({ id: String(req.params.id), owner_user_id: req.user!.sub });
     res.json({ ok: true });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to remove contact' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
-const triggerSchema = z.object({
+const triggerSosSchema = z.object({
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
-  batteryPct: z.number().int().min(0).max(100).default(84),
-  escalationTimeoutSec: z.number().int().min(5).max(300).optional(),
-  simulateMovement: z.boolean().optional(),
+  batteryPct: z.number().int().min(0).max(100).default(82),
+  escalationTimeoutSec: z.number().int().min(5).max(600).default(config.defaultEscalationSeconds),
+  immediate: z.boolean().default(false),
+  simulateMovement: z.boolean().default(true),
 });
 
 apiRouter.post('/sos/trigger', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const u = req.user!;
-  const parsed = triggerSchema.safeParse(req.body);
+  const parsed = triggerSosSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid SOS trigger payload' });
     return;
   }
 
-  const timeoutSec = parsed.data.escalationTimeoutSec ?? config.defaultEscalationSeconds;
+  const userId = req.user!.sub;
+  const { lat, lng, batteryPct, escalationTimeoutSec, immediate, simulateMovement } = parsed.data;
+
   try {
-    const created = await withUserRlsContext(u.sub, u.role, async (client) => {
-      // Prevent duplicate concurrent active/arming sessions for same user
-      const existing = await client.query<{ id: string }>(
-        `SELECT id FROM sos_sessions
-         WHERE user_id = $1 AND status IN ('ARMING', 'ACTIVE', 'ESCALATED', 'ACKNOWLEDGED', 'EN_ROUTE')
-         LIMIT 1`,
-        [u.sub]
-      );
-      if (existing.rowCount && existing.rowCount > 0) {
-        return { conflictId: existing.rows[0].id };
-      }
+    const sosSessions = await col<SosSessionDoc>('sos_sessions');
+    const telemetry = await col<TelemetryPointDoc>('telemetry_points');
+    const users = await col<UserDoc>('users');
+    const auditLogs = await col<AuditLogDoc>('audit_logs');
 
-      const userRow = await client.query<{ full_name: string }>(
-        `SELECT full_name FROM users WHERE id = $1`,
-        [u.sub]
-      );
-      const userName = userRow.rows[0]?.full_name || 'Citizen';
-      const smsPayload = formatOfflineSmsPayload({
-        userName,
-        lat: parsed.data.lat,
-        lng: parsed.data.lng,
-        batteryPct: parsed.data.batteryPct,
-        timestampIso: new Date().toISOString(),
-        sessionCode: 'SOS',
-      });
-
-      const ins = await client.query<{
-        id: string;
-        status: string;
-        arming_expires_at: Date;
-        escalation_timeout_sec: number;
-      }>(
-        `INSERT INTO sos_sessions
-           (user_id, status, trigger_source, escalation_timeout_sec, arming_expires_at,
-            last_lat, last_lng, last_battery, last_speed_mps, last_heading_deg, offline_sms_payload)
-         VALUES ($1, 'ARMING', 'MANUAL', $2, NOW() + ($3 * INTERVAL '1 second'),
-                 $4, $5, $6, 1.4, 45, $7)
-         RETURNING id, status, arming_expires_at, escalation_timeout_sec`,
-        [
-          u.sub,
-          timeoutSec,
-          config.armingCountdownSeconds,
-          parsed.data.lat,
-          parsed.data.lng,
-          parsed.data.batteryPct,
-          smsPayload,
-        ]
-      );
-
-      const session = ins.rows[0];
-      await client.query(
-        `INSERT INTO telemetry_points (session_id, lat, lng, battery_pct, speed_mps, heading_deg)
-         VALUES ($1, $2, $3, $4, 1.4, 45)`,
-        [session.id, parsed.data.lat, parsed.data.lng, parsed.data.batteryPct]
-      );
-
-      return { session, smsPayload };
+    const existing = await sosSessions.findOne({
+      user_id: userId,
+      status: { $in: ['ARMING', 'ACTIVE', 'ESCALATED', 'ACKNOWLEDGED', 'EN_ROUTE'] },
     });
 
-    if ('conflictId' in created) {
-      res.status(409).json({ error: 'An SOS session is already active', sessionId: created.conflictId });
+    if (existing) {
+      res.status(409).json({
+        error: 'An active SOS session already exists',
+        sessionId: existing.id,
+        status: existing.status,
+      });
       return;
     }
 
-    if (parsed.data.simulateMovement) {
+    const now = new Date();
+    const armingExpiresAt = immediate
+      ? now
+      : new Date(now.getTime() + config.armingCountdownSeconds * 1000);
+    const sessionId = randomUUID();
+
+    await sosSessions.insertOne({
+      _id: sessionId,
+      id: sessionId,
+      user_id: userId,
+      incident_id: null,
+      status: 'ARMING',
+      trigger_source: 'MANUAL',
+      escalation_timeout_sec: escalationTimeoutSec,
+      arming_expires_at: armingExpiresAt,
+      escalate_at: null,
+      escalated_at: null,
+      acknowledged_at: null,
+      en_route_at: null,
+      resolved_at: null,
+      cancelled_at: null,
+      sharing_stopped_at: null,
+      last_lat: lat,
+      last_lng: lng,
+      last_battery_pct: batteryPct,
+      created_at: now,
+      updated_at: now,
+    });
+
+    const tpId = randomUUID();
+    await telemetry.insertOne({
+      _id: tpId,
+      id: tpId,
+      sos_session_id: sessionId,
+      user_id: userId,
+      lat,
+      lng,
+      accuracy_m: 8,
+      battery_pct: batteryPct,
+      is_simulated: false,
+      recorded_at: now,
+    });
+
+    await users.updateOne({ id: userId }, { $set: { last_lat: lat, last_lng: lng } });
+
+    const logId = randomUUID();
+    await auditLogs.insertOne({
+      _id: logId,
+      id: logId,
+      sos_session_id: sessionId,
+      actor_user_id: userId,
+      event_type: 'SOS_ARMING',
+      detail: { immediate, escalationTimeoutSec },
+      created_at: now,
+    });
+
+    if (immediate) {
+      await activateSosSession(sessionId);
+    }
+
+    if (simulateMovement) {
       registerSimTrace({
-        sessionId: created.session.id,
-        userId: u.sub,
-        batteryPct: parsed.data.batteryPct,
-        speedMps: 2.4,
+        sessionId,
+        userId,
+        batteryPct,
+        speedMps: 1.8,
         waypointIndex: 0,
         waypoints: [
-          { lat: parsed.data.lat, lng: parsed.data.lng },
-          { lat: parsed.data.lat + 0.00045, lng: parsed.data.lng + 0.00035 },
-          { lat: parsed.data.lat + 0.00085, lng: parsed.data.lng + 0.00072 },
-          { lat: parsed.data.lat + 0.0012, lng: parsed.data.lng + 0.0004 },
-          { lat: parsed.data.lat + 0.00075, lng: parsed.data.lng - 0.00015 },
+          { lat: lat + 0.00025, lng: lng + 0.0002 },
+          { lat: lat + 0.00052, lng: lng + 0.00045 },
+          { lat: lat + 0.00078, lng: lng + 0.00032 },
+          { lat: lat + 0.00095, lng: lng + 0.00012 },
+          { lat: lat + 0.00068, lng: lng - 0.00015 },
+          { lat: lat + 0.00035, lng: lng - 0.00005 },
         ],
       });
     }
 
+    const updated = await sosSessions.findOne({ id: sessionId });
     res.status(201).json({
-      sessionId: created.session.id,
-      status: created.session.status,
-      armingExpiresAt: created.session.arming_expires_at,
-      escalationTimeoutSec: created.session.escalation_timeout_sec,
-      offlineSmsPayload: created.smsPayload,
+      session: updated,
+      offlineSmsPayload: formatOfflineSmsPayload({
+        userName: (await users.findOne({ id: userId }))?.full_name ?? 'Citizen',
+        lat,
+        lng,
+        batteryPct,
+        timestampIso: now.toISOString(),
+        sessionCode: sessionId.slice(0, 8),
+      }),
     });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to trigger SOS' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
 apiRouter.post('/sos/:id/cancel', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const u = req.user!;
   const sessionId = String(req.params.id);
+  const userId = req.user!.sub;
   try {
-    const result = await withUserRlsContext(u.sub, u.role, async (client) => {
-      const upd = await client.query<{ id: string }>(
-        `UPDATE sos_sessions
-         SET status = 'CANCELLED', cancelled_at = NOW(), sharing_stopped_at = NOW(), updated_at = NOW()
-         WHERE id = $1 AND user_id = $2 AND status = 'ARMING'
-         RETURNING id`,
-        [sessionId, u.sub]
-      );
-      return upd.rowCount ?? 0;
-    });
+    const sosSessions = await col<SosSessionDoc>('sos_sessions');
+    const auditLogs = await col<AuditLogDoc>('audit_logs');
 
-    if (result === 0) {
-      res.status(409).json({
-        error: 'Session can only be cancelled during the 5-second arming window. Use Stop Sharing / Resolve instead.',
-      });
+    const session = await sosSessions.findOne({ id: sessionId, user_id: userId });
+    if (!session) {
+      res.status(404).json({ error: 'SOS session not found' });
+      return;
+    }
+    if (!canCancelArmingSession(session.status)) {
+      res.status(400).json({ error: `Cannot cancel session in status ${session.status}` });
       return;
     }
 
+    const now = new Date();
+    await sosSessions.updateOne(
+      { id: sessionId },
+      { $set: { status: 'CANCELLED', cancelled_at: now, updated_at: now } }
+    );
+    const logId = randomUUID();
+    await auditLogs.insertOne({
+      _id: logId,
+      id: logId,
+      sos_session_id: sessionId,
+      actor_user_id: userId,
+      event_type: 'SOS_CANCELLED',
+      detail: {},
+      created_at: now,
+    });
     unregisterSimTrace(sessionId);
-    emitToUser(u.sub, 'sos:updated', { sessionId, status: 'CANCELLED' });
     res.json({ ok: true, status: 'CANCELLED' });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to cancel SOS' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
 const telemetrySchema = z.object({
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
-  batteryPct: z.number().int().min(0).max(100),
-  speedMps: z.number().min(0).max(100).default(1.2),
-  headingDeg: z.number().min(0).max(360).default(0),
+  accuracyM: z.number().positive().optional(),
+  batteryPct: z.number().int().min(0).max(100).optional(),
+  isSimulated: z.boolean().default(false),
 });
 
 apiRouter.post('/sos/:id/telemetry', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const u = req.user!;
-  const sessionId = String(req.params.id);
   const parsed = telemetrySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid telemetry payload' });
     return;
   }
 
+  const sessionId = String(req.params.id);
+  const userId = req.user!.sub;
+  const { lat, lng, accuracyM, batteryPct, isSimulated } = parsed.data;
+
   try {
-    const out = await withUserRlsContext(u.sub, u.role, async (client) => {
-      const sRes = await client.query<{
-        id: string;
-        incident_id: string | null;
-        status: string;
-        sharing_stopped_at: Date | null;
-      }>(
-        `SELECT id, incident_id, status, sharing_stopped_at
-         FROM sos_sessions
-         WHERE id = $1 AND user_id = $2`,
-        [sessionId, u.sub]
-      );
-      if (sRes.rowCount === 0) return { error: 'Not found', code: 404 as const };
-      const s = sRes.rows[0];
-      if (s.sharing_stopped_at || !['ARMING', 'ACTIVE', 'ESCALATED', 'ACKNOWLEDGED', 'EN_ROUTE'].includes(s.status)) {
-        return { error: 'Sharing is stopped for this session', code: 409 as const };
-      }
+    const sosSessions = await col<SosSessionDoc>('sos_sessions');
+    const telemetry = await col<TelemetryPointDoc>('telemetry_points');
+    const users = await col<UserDoc>('users');
 
-      const userRow = await client.query<{ full_name: string }>(
-        `SELECT full_name FROM users WHERE id = $1`,
-        [u.sub]
-      );
-      const smsPayload = formatOfflineSmsPayload({
-        userName: userRow.rows[0]?.full_name || 'Citizen',
-        lat: parsed.data.lat,
-        lng: parsed.data.lng,
-        batteryPct: parsed.data.batteryPct,
-        timestampIso: new Date().toISOString(),
-        sessionCode: sessionId.slice(0, 4).toUpperCase(),
-      });
-
-      await client.query(
-        `INSERT INTO telemetry_points (session_id, lat, lng, battery_pct, speed_mps, heading_deg)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [
-          sessionId,
-          parsed.data.lat,
-          parsed.data.lng,
-          parsed.data.batteryPct,
-          parsed.data.speedMps,
-          parsed.data.headingDeg,
-        ]
-      );
-
-      await client.query(
-        `UPDATE sos_sessions
-         SET last_lat = $1, last_lng = $2, last_battery = $3,
-             last_speed_mps = $4, last_heading_deg = $5,
-             offline_sms_payload = $6, updated_at = NOW()
-         WHERE id = $7`,
-        [
-          parsed.data.lat,
-          parsed.data.lng,
-          parsed.data.batteryPct,
-          parsed.data.speedMps,
-          parsed.data.headingDeg,
-          smsPayload,
-          sessionId,
-        ]
-      );
-
-      return { incidentId: s.incident_id, smsPayload };
-    });
-
-    if ('error' in out && out.code) {
-      res.status(out.code).json({ error: out.error });
+    const session = await sosSessions.findOne({ id: sessionId, user_id: userId });
+    if (!session) {
+      res.status(404).json({ error: 'SOS session not found' });
+      return;
+    }
+    if (['RESOLVED', 'CANCELLED'].includes(session.status) || session.sharing_stopped_at) {
+      res.status(400).json({ error: 'Live sharing is already stopped for this session' });
       return;
     }
 
-    const receivers = await withServiceDb(async (client) => {
-      await updateAssignmentDistances(client, sessionId, parsed.data.lat, parsed.data.lng);
-      if (out.incidentId) {
-        await refreshIncidentMetrics(client, out.incidentId);
-      }
-      return getAuthorizedLiveReceivers(client, sessionId);
+    const now = new Date();
+    const tpId = randomUUID();
+    await telemetry.insertOne({
+      _id: tpId,
+      id: tpId,
+      sos_session_id: sessionId,
+      user_id: userId,
+      lat,
+      lng,
+      accuracy_m: accuracyM ?? 8,
+      battery_pct: batteryPct ?? null,
+      is_simulated: isSimulated,
+      recorded_at: now,
     });
 
-    for (const rId of receivers) {
-      emitToUser(rId, 'telemetry:update', {
-        sessionId,
-        ...parsed.data,
-      });
-    }
-    if (out.incidentId) {
-      emitToCoordinators('incidents:updated', { ts: Date.now() });
+    await sosSessions.updateOne(
+      { id: sessionId },
+      {
+        $set: {
+          last_lat: lat,
+          last_lng: lng,
+          last_battery_pct: batteryPct ?? session.last_battery_pct,
+          updated_at: now,
+        },
+      }
+    );
+
+    await users.updateOne({ id: userId }, { $set: { last_lat: lat, last_lng: lng } });
+
+    if (session.incident_id) {
+      await refreshIncidentMetrics(session.incident_id);
+      emitToCoordinators('incident:updated', { incidentId: session.incident_id });
     }
 
-    res.json({ ok: true, offlineSmsPayload: out.smsPayload });
+    const receivers = await getAuthorizedLiveReceivers(sessionId);
+    const distances = await updateAssignmentDistances(sessionId, lat, lng);
+
+    for (const rId of receivers) {
+      const dist = distances.find((d) => d.responderId === rId);
+      emitToUser(rId, 'telemetry:update', {
+        sessionId,
+        lat,
+        lng,
+        batteryPct,
+        distanceMeters: dist?.distanceMeters,
+        etaSeconds: dist?.etaSeconds,
+        bearingDeg: dist?.bearingDeg,
+        recordedAt: now.toISOString(),
+      });
+    }
+
+    res.status(201).json({ ok: true });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to record telemetry' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
 apiRouter.post('/sos/:id/stop-sharing', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const u = req.user!;
   const sessionId = String(req.params.id);
+  const userId = req.user!.sub;
   try {
-    const sessionInfo = await withUserRlsContext(u.sub, u.role, async (client) => {
-      const upd = await client.query<{ id: string; incident_id: string | null }>(
-        `UPDATE sos_sessions
-         SET status = 'RESOLVED',
-             resolved_at = COALESCE(resolved_at, NOW()),
-             sharing_stopped_at = NOW(),
-             updated_at = NOW()
-         WHERE id = $1 AND user_id = $2 AND status <> 'CANCELLED'
-         RETURNING id, incident_id`,
-        [sessionId, u.sub]
-      );
-      return upd.rows[0] || null;
-    });
+    const sosSessions = await col<SosSessionDoc>('sos_sessions');
+    const assignments = await col<ResponderAssignmentDoc>('responder_assignments');
+    const auditLogs = await col<AuditLogDoc>('audit_logs');
 
-    if (!sessionInfo) {
+    const session = await sosSessions.findOne({ id: sessionId, user_id: userId });
+    if (!session) {
       res.status(404).json({ error: 'SOS session not found' });
       return;
     }
 
-    unregisterSimTrace(sessionId);
+    const now = new Date();
+    const newStatus = 'RESOLVED';
 
-    const notified = await withServiceDb(async (client) => {
-      await client.query(
-        `UPDATE responder_assignments
-         SET status = 'RESOLVED', resolved_at = COALESCE(resolved_at, NOW()), updated_at = NOW()
-         WHERE session_id = $1 AND status <> 'RESOLVED'`,
-        [sessionId]
-      );
-      if (sessionInfo.incident_id) {
-        await refreshIncidentMetrics(client, sessionInfo.incident_id);
+    await sosSessions.updateOne(
+      { id: sessionId },
+      {
+        $set: {
+          status: newStatus,
+          resolved_at: session.resolved_at ?? now,
+          sharing_stopped_at: now,
+          updated_at: now,
+        },
       }
-      const r = await client.query<{ responder_user_id: string }>(
-        `SELECT responder_user_id FROM responder_assignments WHERE session_id = $1`,
-        [sessionId]
-      );
-      return r.rows.map((x) => x.responder_user_id);
+    );
+
+    const activeAssigns = await assignments
+      .find({ sos_session_id: sessionId, status: { $ne: 'RELEASED' } })
+      .toArray();
+    await assignments.updateMany(
+      { sos_session_id: sessionId },
+      { $set: { status: 'RELEASED', updated_at: now } }
+    );
+
+    const logId = randomUUID();
+    await auditLogs.insertOne({
+      _id: logId,
+      id: logId,
+      sos_session_id: sessionId,
+      actor_user_id: userId,
+      event_type: 'SHARING_STOPPED',
+      detail: {},
+      created_at: now,
     });
 
-    emitToUser(u.sub, 'sos:updated', { sessionId, status: 'RESOLVED', sharingStopped: true });
-    for (const rId of notified) {
-      emitToUser(rId, 'sos:updated', { sessionId, status: 'RESOLVED', sharingStopped: true });
+    if (session.incident_id) {
+      await refreshIncidentMetrics(session.incident_id);
+      emitToCoordinators('incident:updated', { incidentId: session.incident_id });
     }
-    emitToCoordinators('incidents:updated', { ts: Date.now() });
 
-    res.json({ ok: true, status: 'RESOLVED' });
+    unregisterSimTrace(sessionId);
+
+    for (const a of activeAssigns) {
+      emitToUser(a.responder_user_id, 'sos:revoked', { sessionId });
+    }
+
+    res.json({ ok: true, status: newStatus });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to stop sharing' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
 apiRouter.get('/sos/my-active', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const u = req.user!;
+  const userId = req.user!.sub;
   try {
-    const payload = await withUserRlsContext(u.sub, u.role, async (client) => {
-      const sRes = await client.query<{
-        id: string;
-        user_id: string;
-        incident_id: string | null;
-        status: SosStatus;
-        trigger_source: string;
-        escalation_timeout_sec: number;
-        arming_expires_at: Date;
-        escalate_at: Date | null;
-        escalated_at: Date | null;
-        acknowledged_at: Date | null;
-        en_route_at: Date | null;
-        resolved_at: Date | null;
-        sharing_stopped_at: Date | null;
-        last_lat: number | null;
-        last_lng: number | null;
-        last_battery: number | null;
-        last_speed_mps: number | null;
-        last_heading_deg: number | null;
-        offline_sms_payload: string | null;
-        created_at: Date;
-      }>(
-        `SELECT id, user_id, incident_id, status, trigger_source, escalation_timeout_sec,
-                arming_expires_at, escalate_at, escalated_at, acknowledged_at, en_route_at,
-                resolved_at, sharing_stopped_at, last_lat, last_lng, last_battery,
-                last_speed_mps, last_heading_deg, offline_sms_payload, created_at
-         FROM sos_sessions
-         WHERE user_id = $1
-         ORDER BY created_at DESC
-         LIMIT 1`,
-        [u.sub]
-      );
+    const sosSessions = await col<SosSessionDoc>('sos_sessions');
+    const telemetry = await col<TelemetryPointDoc>('telemetry_points');
+    const assignments = await col<ResponderAssignmentDoc>('responder_assignments');
+    const users = await col<UserDoc>('users');
+    const incidents = await col<IncidentDoc>('incidents');
 
-      if (sRes.rowCount === 0) return { session: null };
-      const s = sRes.rows[0];
+    const session = await sosSessions.findOne(
+      {
+        user_id: userId,
+        status: { $in: ['ARMING', 'ACTIVE', 'ESCALATED', 'ACKNOWLEDGED', 'EN_ROUTE'] },
+      },
+      { sort: { created_at: -1 } }
+    );
 
-      const trajRes = await client.query<{
-        lat: number;
-        lng: number;
-        battery_pct: number;
-        speed_mps: number;
-        heading_deg: number;
-        recorded_at: Date;
-      }>(
-        `SELECT lat, lng, battery_pct, speed_mps, heading_deg, recorded_at
-         FROM telemetry_points
-         WHERE session_id = $1
-         ORDER BY recorded_at ASC`,
-        [s.id]
-      );
-
-      const assignRes = await client.query<{
-        id: string;
-        responder_user_id: string;
-        tier_notified: 'primary' | 'secondary';
-        status: ResponderActionStatus;
-        distance_meters: number | null;
-        eta_seconds: number | null;
-        responder_lat: number | null;
-        responder_lng: number | null;
-        acknowledged_at: Date | null;
-        en_route_at: Date | null;
-        resolved_at: Date | null;
-        full_name: string;
-        phone: string;
-        avatar_color: string;
-      }>(
-        `SELECT ra.id, ra.responder_user_id, ra.tier_notified, ra.status,
-                ra.distance_meters, ra.eta_seconds, ra.responder_lat, ra.responder_lng,
-                ra.acknowledged_at, ra.en_route_at, ra.resolved_at,
-                u.full_name, u.phone, u.avatar_color
-         FROM responder_assignments ra
-         JOIN users u ON u.id = ra.responder_user_id
-         WHERE ra.session_id = $1
-         ORDER BY ra.tier_notified ASC, u.full_name ASC`,
-        [s.id]
-      );
-
-      let incident: {
-        id: string;
-        code: string;
-        centroidLat: number;
-        centroidLng: number;
-        activeAlertCount: number;
-      } | null = null;
-      if (s.incident_id) {
-        const incRes = await client.query<{
-          id: string;
-          code: string;
-          centroid_lat: number;
-          centroid_lng: number;
-          active_alert_count: number;
-        }>(
-          `SELECT id, code, centroid_lat, centroid_lng, active_alert_count
-           FROM incidents WHERE id = $1`,
-          [s.incident_id]
-        );
-        if (incRes.rows[0]) {
-          incident = {
-            id: incRes.rows[0].id,
-            code: incRes.rows[0].code,
-            centroidLat: incRes.rows[0].centroid_lat,
-            centroidLng: incRes.rows[0].centroid_lng,
-            activeAlertCount: incRes.rows[0].active_alert_count,
-          };
-        }
-      }
-
-      return {
-        session: {
-          id: s.id,
-          userId: s.user_id,
-          incidentId: s.incident_id,
-          incident,
-          status: s.status,
-          triggerSource: s.trigger_source,
-          escalationTimeoutSec: s.escalation_timeout_sec,
-          armingExpiresAt: s.arming_expires_at,
-          escalateAt: s.escalate_at,
-          escalatedAt: s.escalated_at,
-          acknowledgedAt: s.acknowledged_at,
-          enRouteAt: s.en_route_at,
-          resolvedAt: s.resolved_at,
-          sharingStoppedAt: s.sharing_stopped_at,
-          lastLat: s.last_lat,
-          lastLng: s.last_lng,
-          lastBattery: s.last_battery,
-          lastSpeedMps: s.last_speed_mps,
-          lastHeadingDeg: s.last_heading_deg,
-          offlineSmsPayload: s.offline_sms_payload,
-          createdAt: s.created_at,
-          trajectory: trajRes.rows.map((t) => ({
-            lat: t.lat,
-            lng: t.lng,
-            batteryPct: t.battery_pct,
-            speedMps: t.speed_mps,
-            headingDeg: t.heading_deg,
-            recordedAt: t.recorded_at,
-          })),
-          responders: assignRes.rows.map((a) => ({
-            id: a.id,
-            responderUserId: a.responder_user_id,
-            tierNotified: a.tier_notified,
-            status: a.status,
-            distanceMeters: a.distance_meters,
-            etaSeconds: a.eta_seconds,
-            responderLat: a.responder_lat,
-            responderLng: a.responder_lng,
-            acknowledgedAt: a.acknowledged_at,
-            enRouteAt: a.en_route_at,
-            resolvedAt: a.resolved_at,
-            fullName: a.full_name,
-            phone: a.phone,
-            avatarColor: a.avatar_color,
-          })),
-        },
-      };
-    });
-    res.json(payload);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to load SOS session' });
-  }
-});
-
-// =========================================================================
-// RESPONDER ENDPOINTS (STRICTLY RLS SCOPED)
-// =========================================================================
-
-apiRouter.get('/responder/alerts', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const u = req.user!;
-  try {
-    const alerts = await withUserRlsContext(u.sub, u.role, async (client) => {
-      // RLS on `sos_sessions` strictly filters out ARMING, CANCELLED, unauthorized users,
-      // and pre-escalation sessions for secondary contacts!
-      const sRes = await client.query<{
-        id: string;
-        user_id: string;
-        incident_id: string | null;
-        status: SosStatus;
-        trigger_source: string;
-        escalated_at: Date | null;
-        sharing_stopped_at: Date | null;
-        last_lat: number | null;
-        last_lng: number | null;
-        last_battery: number | null;
-        last_speed_mps: number | null;
-        last_heading_deg: number | null;
-        created_at: Date;
-        owner_name: string;
-        owner_phone: string;
-        owner_color: string;
-        my_tier: 'primary' | 'secondary';
-        assignment_status: ResponderActionStatus | null;
-        distance_meters: number | null;
-        eta_seconds: number | null;
-        incident_code: string | null;
-        incident_centroid_lat: number | null;
-        incident_centroid_lng: number | null;
-        incident_active_count: number | null;
-      }>(
-        `SELECT s.id, s.user_id, s.incident_id, s.status, s.trigger_source,
-                s.escalated_at, s.sharing_stopped_at, s.last_lat, s.last_lng,
-                s.last_battery, s.last_speed_mps, s.last_heading_deg, s.created_at,
-                u.full_name AS owner_name, u.phone AS owner_phone, u.avatar_color AS owner_color,
-                tc.tier AS my_tier,
-                ra.status AS assignment_status, ra.distance_meters, ra.eta_seconds,
-                inc.code AS incident_code, inc.centroid_lat AS incident_centroid_lat,
-                inc.centroid_lng AS incident_centroid_lng, inc.active_alert_count AS incident_active_count
-         FROM sos_sessions s
-         JOIN users u ON u.id = s.user_id
-         JOIN trusted_contacts tc ON tc.owner_user_id = s.user_id AND tc.contact_user_id = $1
-         LEFT JOIN responder_assignments ra ON ra.session_id = s.id AND ra.responder_user_id = $1
-         LEFT JOIN incidents inc ON inc.id = s.incident_id
-         WHERE s.user_id <> $1
-         ORDER BY s.created_at DESC`,
-        [u.sub]
-      );
-
-      const results = [];
-      for (const row of sRes.rows) {
-        // RLS on `telemetry_points` returns 0 rows if sharing stopped or session resolved
-        const trajRes = await client.query<{
-          lat: number;
-          lng: number;
-          battery_pct: number;
-          speed_mps: number;
-          heading_deg: number;
-          recorded_at: Date;
-        }>(
-          `SELECT lat, lng, battery_pct, speed_mps, heading_deg, recorded_at
-           FROM telemetry_points
-           WHERE session_id = $1
-           ORDER BY recorded_at ASC`,
-          [row.id]
-        );
-
-        const isSharingLive =
-          row.sharing_stopped_at === null &&
-          ['ACTIVE', 'ESCALATED', 'ACKNOWLEDGED', 'EN_ROUTE'].includes(row.status);
-
-        results.push({
-          sessionId: row.id,
-          userId: row.user_id,
-          ownerName: row.owner_name,
-          ownerPhone: row.owner_phone,
-          ownerColor: row.owner_color,
-          myTier: row.my_tier,
-          status: row.status,
-          assignmentStatus: row.assignment_status ?? 'NOTIFIED',
-          triggerSource: row.trigger_source,
-          escalatedAt: row.escalated_at,
-          isSharingLive,
-          // Strictly redact last coordinates once sharing has stopped!
-          lastLat: isSharingLive ? row.last_lat : null,
-          lastLng: isSharingLive ? row.last_lng : null,
-          lastBattery: isSharingLive ? row.last_battery : null,
-          lastSpeedMps: isSharingLive ? row.last_speed_mps : null,
-          lastHeadingDeg: isSharingLive ? row.last_heading_deg : null,
-          distanceMeters: row.distance_meters,
-          etaSeconds: row.eta_seconds,
-          createdAt: row.created_at,
-          incident: row.incident_id
-            ? {
-                id: row.incident_id,
-                code: row.incident_code,
-                centroidLat: row.incident_centroid_lat,
-                centroidLng: row.incident_centroid_lng,
-                activeAlertCount: row.incident_active_count,
-              }
-            : null,
-          trajectory: trajRes.rows.map((t) => ({
-            lat: t.lat,
-            lng: t.lng,
-            batteryPct: t.battery_pct,
-            speedMps: t.speed_mps,
-            headingDeg: t.heading_deg,
-            recordedAt: t.recorded_at,
-          })),
-        });
-      }
-      return results;
-    });
-
-    res.json({ alerts });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to load responder alerts' });
-  }
-});
-
-const responderStatusSchema = z.object({
-  status: z.enum(['ACKNOWLEDGED', 'EN_ROUTE', 'RESOLVED']),
-  responderLat: z.number().min(-90).max(90).optional(),
-  responderLng: z.number().min(-180).max(180).optional(),
-});
-
-apiRouter.post(
-  '/responder/alerts/:sessionId/status',
-  requireAuth,
-  async (req: AuthenticatedRequest, res: Response) => {
-    const u = req.user!;
-    const sessionId = String(req.params.sessionId);
-    const parsed = responderStatusSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid responder status payload' });
+    if (!session) {
+      res.json({ session: null });
       return;
     }
 
+    const inc = session.incident_id
+      ? await incidents.findOne({ id: session.incident_id })
+      : null;
+
+    const tpRows = await telemetry
+      .find({ sos_session_id: session.id })
+      .sort({ recorded_at: -1 })
+      .limit(30)
+      .toArray();
+
+    const assignRows = await assignments
+      .find({ sos_session_id: session.id })
+      .sort({ tier: 1, notified_at: 1 })
+      .toArray();
+    const responderUsers = await users
+      .find({ id: { $in: assignRows.map((a) => a.responder_user_id) } })
+      .toArray();
+    const rMap = new Map(responderUsers.map((u) => [u.id, u]));
+
+    const formattedAssignments = assignRows.map((a) => {
+      const ru = rMap.get(a.responder_user_id);
+      const dist =
+        ru?.last_lat != null && ru?.last_lng != null && session.last_lat != null && session.last_lng != null
+          ? Math.round(haversineMeters({ lat: ru.last_lat, lng: ru.last_lng }, { lat: session.last_lat, lng: session.last_lng }))
+          : null;
+      return {
+        id: a.id,
+        responder_user_id: a.responder_user_id,
+        tier: a.tier,
+        status: a.status,
+        notified_at: a.notified_at,
+        acknowledged_at: a.acknowledged_at,
+        en_route_at: a.en_route_at,
+        full_name: ru?.full_name ?? 'Responder',
+        phone: ru?.phone ?? '',
+        avatar_color: ru?.avatar_color ?? '#3b82f6',
+        last_lat: ru?.last_lat ?? null,
+        last_lng: ru?.last_lng ?? null,
+        distanceMeters: dist,
+        etaSeconds: dist !== null ? computeEtaSeconds(dist, 4.5) : null,
+      };
+    });
+
+    res.json({
+      session: {
+        ...session,
+        incident_code: inc?.code ?? null,
+        telemetry: tpRows.reverse(),
+        assignments: formattedAssignments,
+        offlineSmsPayload:
+          session.last_lat !== null && session.last_lng !== null
+            ? formatOfflineSmsPayload({
+                userName: (await users.findOne({ id: userId }))?.full_name ?? 'Citizen',
+                lat: session.last_lat,
+                lng: session.last_lng,
+                batteryPct: session.last_battery_pct ?? 80,
+                timestampIso: new Date(session.updated_at).toISOString(),
+                sessionCode: session.id.slice(0, 8),
+              })
+            : null,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+apiRouter.get('/responder/alerts', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const userId = req.user!.sub;
+  try {
+    const assignments = await col<ResponderAssignmentDoc>('responder_assignments');
+    const sosSessions = await col<SosSessionDoc>('sos_sessions');
+    const users = await col<UserDoc>('users');
+    const incidents = await col<IncidentDoc>('incidents');
+    const telemetry = await col<TelemetryPointDoc>('telemetry_points');
+
+    const myAssigns = await assignments
+      .find({ responder_user_id: userId, status: { $ne: 'RELEASED' } })
+      .toArray();
+
+    const responderUser = await users.findOne({ id: userId });
+    const alerts: Array<Record<string, unknown>> = [];
+
+    for (const a of myAssigns) {
+      const s = await sosSessions.findOne({ id: a.sos_session_id });
+      if (!s || !['ACTIVE', 'ESCALATED', 'ACKNOWLEDGED', 'EN_ROUTE'].includes(s.status)) {
+        continue;
+      }
+      const citizen = await users.findOne({ id: s.user_id });
+      const inc = s.incident_id ? await incidents.findOne({ id: s.incident_id }) : null;
+      const tpRows = await telemetry
+        .find({ sos_session_id: s.id })
+        .sort({ recorded_at: -1 })
+        .limit(20)
+        .toArray();
+
+      const distanceMeters =
+        responderUser?.last_lat != null &&
+        responderUser?.last_lng != null &&
+        s.last_lat != null &&
+        s.last_lng != null
+          ? Math.round(
+              haversineMeters(
+                { lat: responderUser.last_lat, lng: responderUser.last_lng },
+                { lat: s.last_lat, lng: s.last_lng }
+              )
+            )
+          : null;
+
+      const bearingDeg =
+        responderUser?.last_lat != null &&
+        responderUser?.last_lng != null &&
+        s.last_lat != null &&
+        s.last_lng != null
+          ? computeBearingDegrees(
+              { lat: responderUser.last_lat, lng: responderUser.last_lng },
+              { lat: s.last_lat, lng: s.last_lng }
+            )
+          : null;
+
+      alerts.push({
+        assignmentId: a.id,
+        assignmentTier: a.tier,
+        assignmentStatus: a.status,
+        sessionId: s.id,
+        sessionStatus: s.status,
+        triggerSource: s.trigger_source,
+        lastLat: s.last_lat,
+        lastLng: s.last_lng,
+        lastBatteryPct: s.last_battery_pct,
+        createdAt: s.created_at,
+        escalateAt: s.escalate_at,
+        escalatedAt: s.escalated_at,
+        citizenId: s.user_id,
+        citizenName: citizen?.full_name ?? 'Citizen',
+        citizenPhone: citizen?.phone ?? '',
+        citizenAvatarColor: citizen?.avatar_color ?? '#ef4444',
+        incidentCode: inc?.code ?? null,
+        distanceMeters,
+        etaSeconds: distanceMeters !== null ? computeEtaSeconds(distanceMeters, 4.5) : null,
+        bearingDeg,
+        telemetry: tpRows.reverse(),
+      });
+    }
+
+    res.json({ alerts });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+const responderActionSchema = z.object({
+  action: z.enum(['acknowledge', 'en_route', 'resolve']),
+});
+
+apiRouter.post(
+  '/responder/alerts/:sessionId/action',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = responderActionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid responder action' });
+      return;
+    }
+
+    const sessionId = String(req.params.sessionId);
+    const responderId = req.user!.sub;
+    const { action } = parsed.data;
+
     try {
-      // Step 1: Verify under RLS that this responder actually has access & an assignment
-      const visible = await withUserRlsContext(u.sub, u.role, async (client) => {
-        const check = await client.query<{
-          session_id: string;
-          owner_user_id: string;
-          session_status: SosStatus;
-          escalated_at: Date | null;
-          last_lat: number | null;
-          last_lng: number | null;
-          assignment_id: string | null;
-        }>(
-          `SELECT s.id AS session_id, s.user_id AS owner_user_id, s.status AS session_status,
-                  s.escalated_at, s.last_lat, s.last_lng, ra.id AS assignment_id
-           FROM sos_sessions s
-           LEFT JOIN responder_assignments ra
-             ON ra.session_id = s.id AND ra.responder_user_id = $2
-           WHERE s.id = $1 AND s.user_id <> $2`,
-          [sessionId, u.sub]
-        );
-        return check.rows[0] || null;
+      const assignments = await col<ResponderAssignmentDoc>('responder_assignments');
+      const sosSessions = await col<SosSessionDoc>('sos_sessions');
+      const auditLogs = await col<AuditLogDoc>('audit_logs');
+
+      const assignment = await assignments.findOne({
+        sos_session_id: sessionId,
+        responder_user_id: responderId,
       });
 
-      if (!visible || !visible.assignment_id) {
-        res.status(403).json({ error: 'Access denied: responder is not authorized for this active alert' });
+      if (!assignment || assignment.status === 'RELEASED') {
+        res.status(403).json({ error: 'Not authorized for this SOS session' });
         return;
       }
 
-      // Step 2: Update assignment + aggregate session status cleanly
-      const result = await withServiceDb(async (client) => {
-        const userGeo = await client.query<{ last_lat: number | null; last_lng: number | null }>(
-          `SELECT last_lat, last_lng FROM users WHERE id = $1`,
-          [u.sub]
-        );
-        const rLat = parsed.data.responderLat ?? userGeo.rows[0]?.last_lat ?? null;
-        const rLng = parsed.data.responderLng ?? userGeo.rows[0]?.last_lng ?? null;
+      const session = await sosSessions.findOne({ id: sessionId });
+      if (!session) {
+        res.status(404).json({ error: 'Session not found' });
+        return;
+      }
 
-        if (parsed.data.responderLat !== undefined && parsed.data.responderLng !== undefined) {
-          await client.query(`UPDATE users SET last_lat = $1, last_lng = $2 WHERE id = $3`, [
-            rLat,
-            rLng,
-            u.sub,
-          ]);
-        }
+      const now = new Date();
+      let newSessionStatus = session.status;
 
-        let dist: number | null = null;
-        let eta: number | null = null;
-        if (
-          rLat !== null &&
-          rLng !== null &&
-          visible.last_lat !== null &&
-          visible.last_lng !== null
-        ) {
-          dist = Math.round(
-            haversineMeters({ lat: rLat, lng: rLng }, { lat: visible.last_lat, lng: visible.last_lng })
+      if (action === 'acknowledge') {
+        if (['ACTIVE', 'ESCALATED'].includes(session.status)) {
+          newSessionStatus = 'ACKNOWLEDGED';
+          await sosSessions.updateOne(
+            { id: sessionId },
+            { $set: { status: 'ACKNOWLEDGED', acknowledged_at: now, updated_at: now } }
           );
-          eta = computeEtaSeconds(dist);
         }
-
-        await client.query(
-          `UPDATE responder_assignments
-           SET status = $1,
-               responder_lat = COALESCE($2, responder_lat),
-               responder_lng = COALESCE($3, responder_lng),
-               distance_meters = COALESCE($4, distance_meters),
-               eta_seconds = COALESCE($5, eta_seconds),
-               acknowledged_at = CASE WHEN $1 IN ('ACKNOWLEDGED','EN_ROUTE','RESOLVED') THEN COALESCE(acknowledged_at, NOW()) ELSE acknowledged_at END,
-               en_route_at = CASE WHEN $1 = 'EN_ROUTE' THEN COALESCE(en_route_at, NOW()) ELSE en_route_at END,
-               resolved_at = CASE WHEN $1 = 'RESOLVED' THEN COALESCE(resolved_at, NOW()) ELSE resolved_at END,
-               updated_at = NOW()
-           WHERE id = $6`,
-          [parsed.data.status, rLat, rLng, dist, eta, visible.assignment_id]
+        await assignments.updateOne(
+          { id: assignment.id },
+          { $set: { status: 'ACKNOWLEDGED', acknowledged_at: now, updated_at: now } }
         );
-
-        const allAssignRes = await client.query<{ status: ResponderActionStatus }>(
-          `SELECT status FROM responder_assignments WHERE session_id = $1`,
-          [sessionId]
-        );
-        const nextSessionStatus = deriveAggregateSessionStatus(
-          visible.session_status,
-          allAssignRes.rows.map((x) => x.status),
-          Boolean(visible.escalated_at)
-        );
-
-        const stopSharing = nextSessionStatus === 'RESOLVED';
-        await client.query(
-          `UPDATE sos_sessions
-           SET status = $1,
-               acknowledged_at = CASE WHEN $1 IN ('ACKNOWLEDGED','EN_ROUTE','RESOLVED') THEN COALESCE(acknowledged_at, NOW()) ELSE acknowledged_at END,
-               en_route_at = CASE WHEN $1 = 'EN_ROUTE' THEN COALESCE(en_route_at, NOW()) ELSE en_route_at END,
-               resolved_at = CASE WHEN $1 = 'RESOLVED' THEN COALESCE(resolved_at, NOW()) ELSE resolved_at END,
-               sharing_stopped_at = CASE WHEN $2 THEN COALESCE(sharing_stopped_at, NOW()) ELSE sharing_stopped_at END,
-               updated_at = NOW()
-           WHERE id = $3`,
-          [nextSessionStatus, stopSharing, sessionId]
-        );
-
-        if (stopSharing) {
-          unregisterSimTrace(sessionId);
-          const incRow = await client.query<{ incident_id: string | null }>(
-            `SELECT incident_id FROM sos_sessions WHERE id = $1`,
-            [sessionId]
+      } else if (action === 'en_route') {
+        if (['ACTIVE', 'ESCALATED', 'ACKNOWLEDGED'].includes(session.status)) {
+          newSessionStatus = 'EN_ROUTE';
+          await sosSessions.updateOne(
+            { id: sessionId },
+            { $set: { status: 'EN_ROUTE', en_route_at: now, updated_at: now } }
           );
-          if (incRow.rows[0]?.incident_id) {
-            await refreshIncidentMetrics(client, incRow.rows[0].incident_id);
+        }
+        await assignments.updateOne(
+          { id: assignment.id },
+          {
+            $set: {
+              status: 'EN_ROUTE',
+              acknowledged_at: assignment.acknowledged_at ?? now,
+              en_route_at: now,
+              updated_at: now,
+            },
           }
-        }
-
-        await client.query(
-          `INSERT INTO audit_logs (session_id, actor_user_id, event_type, details)
-           VALUES ($1, $2, $3, $4::jsonb)`,
-          [
-            sessionId,
-            u.sub,
-            `RESPONDER_${parsed.data.status}`,
-            JSON.stringify({ distanceMeters: dist, etaSeconds: eta, nextSessionStatus }),
-          ]
         );
+      } else if (action === 'resolve') {
+        if (!['RESOLVED', 'CANCELLED'].includes(session.status)) {
+          newSessionStatus = 'RESOLVED';
+          await sosSessions.updateOne(
+            { id: sessionId },
+            {
+              $set: {
+                status: 'RESOLVED',
+                resolved_at: now,
+                sharing_stopped_at: now,
+                updated_at: now,
+              },
+            }
+          );
+        }
+        await assignments.updateMany(
+          { sos_session_id: sessionId },
+          { $set: { status: 'RELEASED', updated_at: now } }
+        );
+        if (session.incident_id) {
+          await refreshIncidentMetrics(session.incident_id);
+          emitToCoordinators('incident:updated', { incidentId: session.incident_id });
+        }
+        unregisterSimTrace(sessionId);
+      }
 
-        return { nextSessionStatus, dist, eta };
+      const logId = randomUUID();
+      await auditLogs.insertOne({
+        _id: logId,
+        id: logId,
+        sos_session_id: sessionId,
+        actor_user_id: responderId,
+        event_type: `RESPONDER_${action.toUpperCase()}`,
+        detail: {},
+        created_at: now,
       });
 
-      emitToUser(visible.owner_user_id, 'sos:updated', {
+      emitToUser(session.user_id, 'sos:status_changed', {
         sessionId,
-        status: result.nextSessionStatus,
-        responderUserId: u.sub,
-        responderStatus: parsed.data.status,
-        distanceMeters: result.dist,
-        etaSeconds: result.eta,
+        status: newSessionStatus,
+        responderId,
+        action,
       });
-      emitToCoordinators('incidents:updated', { ts: Date.now() });
 
-      res.json({
-        ok: true,
-        assignmentStatus: parsed.data.status,
-        sessionStatus: result.nextSessionStatus,
-        distanceMeters: result.dist,
-        etaSeconds: result.eta,
-      });
+      res.json({ ok: true, status: newSessionStatus });
     } catch (err) {
-      console.error(err);
-      res.status(500).json({ error: 'Failed to update responder status' });
+      res.status(500).json({ error: (err as Error).message });
     }
   }
 );
 
-// =========================================================================
-// MULTI-USER INCIDENT COORDINATION VIEW (STRICT RLS SCOPED)
-// =========================================================================
-
-apiRouter.get('/incidents', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const u = req.user!;
+apiRouter.get('/incidents', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
   try {
-    const incidents = await withUserRlsContext(u.sub, u.role, async (client) => {
-      const incRes = await client.query<{
-        id: string;
-        code: string;
-        centroid_lat: number;
-        centroid_lng: number;
-        radius_meters: number;
-        active_alert_count: number;
-        status: string;
-        created_at: Date;
-        updated_at: Date;
-      }>(
-        `SELECT id, code, centroid_lat, centroid_lng, radius_meters,
-                active_alert_count, status, created_at, updated_at
-         FROM incidents
-         ORDER BY updated_at DESC`
-      );
-
-      const out = [];
-      for (const inc of incRes.rows) {
-        // RLS on sos_sessions ensures we ONLY retrieve individual alerts authorized for this caller!
-        const sesRes = await client.query<{
-          id: string;
-          user_id: string;
-          status: SosStatus;
-          last_lat: number | null;
-          last_lng: number | null;
-          last_battery: number | null;
-          sharing_stopped_at: Date | null;
-          escalated_at: Date | null;
-          full_name: string;
-          avatar_color: string;
-        }>(
-          `SELECT s.id, s.user_id, s.status, s.last_lat, s.last_lng, s.last_battery,
-                  s.sharing_stopped_at, s.escalated_at, u.full_name, u.avatar_color
-           FROM sos_sessions s
-           JOIN users u ON u.id = s.user_id
-           WHERE s.incident_id = $1
-             AND s.status NOT IN ('CANCELLED', 'ARMING')
-           ORDER BY s.created_at ASC`,
-          [inc.id]
-        );
-
-        const authorizedAlerts = sesRes.rows.map((s) => {
-          const isLive =
-            s.sharing_stopped_at === null &&
-            ['ACTIVE', 'ESCALATED', 'ACKNOWLEDGED', 'EN_ROUTE'].includes(s.status);
-          return {
-            sessionId: s.id,
-            userId: s.user_id,
-            userName: s.full_name,
-            avatarColor: s.avatar_color,
-            status: s.status,
-            escalated: Boolean(s.escalated_at),
-            lat: isLive ? s.last_lat : null,
-            lng: isLive ? s.last_lng : null,
-            batteryPct: isLive ? s.last_battery : null,
-          };
-        });
-
-        out.push({
-          id: inc.id,
-          code: inc.code,
-          centroidLat: inc.centroid_lat,
-          centroidLng: inc.centroid_lng,
-          radiusMeters: inc.radius_meters,
-          activeAlertCount: inc.active_alert_count,
-          status: inc.status,
-          createdAt: inc.created_at,
-          updatedAt: inc.updated_at,
-          authorizedAlerts,
-          redactedAlertCount: Math.max(0, inc.active_alert_count - authorizedAlerts.length),
-        });
-      }
-      return out;
+    const incidents = await col<IncidentDoc>('incidents');
+    const rows = await incidents.find().sort({ updated_at: -1 }).limit(20).toArray();
+    res.json({
+      incidents: rows.map((r) => ({
+        id: r.id,
+        code: r.code,
+        centroidLat: r.centroid_lat,
+        centroidLng: r.centroid_lng,
+        radiusMeters: r.radius_meters,
+        activeAlertCount: r.active_alert_count,
+        status: r.status,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      })),
     });
-
-    res.json({ incidents });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to load incidents' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
-// =========================================================================
-// SAFE-JOURNEY CHECK-IN TIMER (OPTIONAL EXTENSION)
-// =========================================================================
-
 apiRouter.get('/journeys/active', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const u = req.user!;
+  const userId = req.user!.sub;
   try {
-    const journey = await withUserRlsContext(u.sub, u.role, async (client) => {
-      const r = await client.query<{
-        id: string;
-        destination_label: string;
-        duration_seconds: number;
-        due_at: Date;
-        status: string;
-        triggered_session_id: string | null;
-      }>(
-        `SELECT id, destination_label, duration_seconds, due_at, status, triggered_session_id
-         FROM safe_journeys
-         WHERE user_id = $1 AND status = 'ACTIVE'
-         ORDER BY created_at DESC
-         LIMIT 1`,
-        [u.sub]
-      );
-      return r.rows[0]
-        ? {
-            id: r.rows[0].id,
-            destinationLabel: r.rows[0].destination_label,
-            durationSeconds: r.rows[0].duration_seconds,
-            dueAt: r.rows[0].due_at,
-            status: r.rows[0].status,
-            triggeredSessionId: r.rows[0].triggered_session_id,
-          }
-        : null;
-    });
-    res.json({ journey });
+    const journeys = await col<SafeJourneyDoc>('safe_journeys');
+    const row = await journeys.findOne(
+      { user_id: userId, status: 'ACTIVE' },
+      { sort: { created_at: -1 } }
+    );
+    res.json({ journey: row || null });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to fetch safe journey' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
 const journeySchema = z.object({
   destinationLabel: z.string().min(1).max(120),
-  durationSeconds: z.number().int().min(10).max(14400),
-  lat: z.number().min(-90).max(90),
-  lng: z.number().min(-180).max(180),
-  batteryPct: z.number().int().min(0).max(100).default(85),
+  expectedMinutes: z.number().min(0.1).max(240),
+  lat: z.number().min(-90).max(90).optional(),
+  lng: z.number().min(-180).max(180).optional(),
 });
 
 apiRouter.post('/journeys', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const u = req.user!;
   const parsed = journeySchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid safe journey payload' });
+    res.status(400).json({ error: 'Invalid journey payload' });
     return;
   }
+
+  const userId = req.user!.sub;
+  const { destinationLabel, expectedMinutes, lat, lng } = parsed.data;
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + expectedMinutes * 60 * 1000);
+
   try {
-    const journey = await withUserRlsContext(u.sub, u.role, async (client) => {
-      await client.query(
-        `UPDATE safe_journeys SET status = 'CANCELLED', updated_at = NOW()
-         WHERE user_id = $1 AND status = 'ACTIVE'`,
-        [u.sub]
-      );
-      const r = await client.query<{
-        id: string;
-        destination_label: string;
-        duration_seconds: number;
-        due_at: Date;
-        status: string;
-      }>(
-        `INSERT INTO safe_journeys (user_id, destination_label, duration_seconds, due_at, last_lat, last_lng, last_battery)
-         VALUES ($1, $2, $3, NOW() + ($3 * INTERVAL '1 second'), $4, $5, $6)
-         RETURNING id, destination_label, duration_seconds, due_at, status`,
-        [
-          u.sub,
-          parsed.data.destinationLabel,
-          parsed.data.durationSeconds,
-          parsed.data.lat,
-          parsed.data.lng,
-          parsed.data.batteryPct,
-        ]
-      );
-      return r.rows[0];
-    });
-    res.status(201).json({
-      journey: {
-        id: journey.id,
-        destinationLabel: journey.destination_label,
-        durationSeconds: journey.duration_seconds,
-        dueAt: journey.due_at,
-        status: journey.status,
-      },
-    });
+    const journeys = await col<SafeJourneyDoc>('safe_journeys');
+    await journeys.updateMany(
+      { user_id: userId, status: 'ACTIVE' },
+      { $set: { status: 'CANCELLED', updated_at: now } }
+    );
+
+    const id = randomUUID();
+    const doc: SafeJourneyDoc = {
+      _id: id,
+      id,
+      user_id: userId,
+      destination_label: destinationLabel,
+      expected_minutes: Math.max(1, Math.round(expectedMinutes)),
+      expires_at: expiresAt,
+      status: 'ACTIVE',
+      last_lat: lat ?? null,
+      last_lng: lng ?? null,
+      created_at: now,
+      updated_at: now,
+    };
+    await journeys.insertOne(doc);
+    res.status(201).json({ journey: doc });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to start safe journey' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
 apiRouter.post('/journeys/:id/check-in', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const u = req.user!;
+  const userId = req.user!.sub;
+  const journeyId = String(req.params.id);
   try {
-    const count = await withUserRlsContext(u.sub, u.role, async (client) => {
-      const r = await client.query(
-        `UPDATE safe_journeys SET status = 'CHECKED_IN', updated_at = NOW()
-         WHERE id = $1 AND user_id = $2 AND status = 'ACTIVE'`,
-        [req.params.id, u.sub]
-      );
-      return r.rowCount ?? 0;
-    });
-    if (count === 0) {
-      res.status(404).json({ error: 'Active journey not found' });
-      return;
-    }
-    res.json({ ok: true, status: 'CHECKED_IN' });
+    const journeys = await col<SafeJourneyDoc>('safe_journeys');
+    await journeys.updateOne(
+      { id: journeyId, user_id: userId },
+      { $set: { status: 'COMPLETED', updated_at: new Date() } }
+    );
+    res.json({ ok: true });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to confirm arrival' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
-
-// =========================================================================
-// JUDGE / SIMULATION HARNESS ENDPOINTS
-// =========================================================================
 
 apiRouter.post('/sim/spawn-cluster', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-  const escalationTimeoutSec = Number(req.body?.escalationTimeoutSec || 15);
+  const lat = Number(req.body?.lat) || 15.3652;
+  const lng = Number(req.body?.lng) || 75.1246;
+  const timeoutSec = Number(req.body?.escalationTimeoutSec) || 20;
+
   try {
-    const spawned = await withServiceDb(async (client) => {
-      // Clear any previous simulation sessions for Aarav & Diya so demo is repeatable
-      const targetEmails = ['aarav@demo.pulse', 'diya@demo.pulse'];
-      const usersRes = await client.query<{
-        id: string;
-        email: string;
-        full_name: string;
-      }>(`SELECT id, email, full_name FROM users WHERE email = ANY($1::text[])`, [targetEmails]);
+    const users = await col<UserDoc>('users');
+    const sosSessions = await col<SosSessionDoc>('sos_sessions');
+    const telemetry = await col<TelemetryPointDoc>('telemetry_points');
 
-      const aarav = usersRes.rows.find((r) => r.email === 'aarav@demo.pulse');
-      const diya = usersRes.rows.find((r) => r.email === 'diya@demo.pulse');
-      if (!aarav || !diya) throw new Error('Seeded demo users missing');
+    const citizens = await users
+      .find({ email: { $in: ['aarav@demo.pulse', 'diya@demo.pulse'] } })
+      .toArray();
 
-      const configs = [
-        {
-          user: aarav,
-          battery: 72,
-          waypoints: [
-            { lat: 15.3647, lng: 75.124 },
-            { lat: 15.3651, lng: 75.1244 },
-            { lat: 15.3655, lng: 75.1247 },
-            { lat: 15.3659, lng: 75.1243 },
-          ],
-        },
-        {
-          user: diya,
-          battery: 48,
-          // ~155m away from Aarav -> clusters into the same Incident!
-          waypoints: [
-            { lat: 15.3658, lng: 75.125 },
-            { lat: 15.3654, lng: 75.1253 },
-            { lat: 15.365, lng: 75.1249 },
-            { lat: 15.3646, lng: 75.1245 },
-          ],
-        },
-      ];
+    const createdIds: string[] = [];
+    const now = new Date();
 
-      const createdIds: Array<{ sessionId: string; userId: string; userName: string }> = [];
-
-      for (const cfg of configs) {
-        // Close any lingering sessions for this demo user
-        await client.query(
-          `UPDATE sos_sessions
-           SET status = 'RESOLVED', sharing_stopped_at = COALESCE(sharing_stopped_at, NOW()), updated_at = NOW()
-           WHERE user_id = $1 AND status IN ('ARMING', 'ACTIVE', 'ESCALATED', 'ACKNOWLEDGED', 'EN_ROUTE')`,
-          [cfg.user.id]
-        );
-
-        const p0 = cfg.waypoints[0];
-        const smsPayload = formatOfflineSmsPayload({
-          userName: cfg.user.full_name,
-          lat: p0.lat,
-          lng: p0.lng,
-          batteryPct: cfg.battery,
-          timestampIso: new Date().toISOString(),
-          sessionCode: 'SIM',
-        });
-
-        const ins = await client.query<{ id: string }>(
-          `INSERT INTO sos_sessions
-             (user_id, status, trigger_source, escalation_timeout_sec, arming_expires_at,
-              last_lat, last_lng, last_battery, last_speed_mps, last_heading_deg, offline_sms_payload)
-           VALUES ($1, 'ARMING', 'SIMULATION', $2, NOW(), $3, $4, $5, 2.3, 40, $6)
-           RETURNING id`,
-          [cfg.user.id, escalationTimeoutSec, p0.lat, p0.lng, cfg.battery, smsPayload]
-        );
-        const sessionId = ins.rows[0].id;
-        await client.query(
-          `INSERT INTO telemetry_points (session_id, lat, lng, battery_pct, speed_mps, heading_deg)
-           VALUES ($1, $2, $3, $4, 2.3, 40)`,
-          [sessionId, p0.lat, p0.lng, cfg.battery]
-        );
-
-        registerSimTrace({
-          sessionId,
-          userId: cfg.user.id,
-          waypoints: cfg.waypoints,
-          waypointIndex: 0,
-          batteryPct: cfg.battery,
-          speedMps: 2.3,
-        });
-
-        createdIds.push({ sessionId, userId: cfg.user.id, userName: cfg.user.full_name });
+    for (let i = 0; i < citizens.length; i++) {
+      const c = citizens[i];
+      const existing = await sosSessions.findOne({
+        user_id: c.id,
+        status: { $in: ['ARMING', 'ACTIVE', 'ESCALATED', 'ACKNOWLEDGED', 'EN_ROUTE'] },
+      });
+      if (existing) {
+        createdIds.push(existing.id);
+        continue;
       }
 
-      return createdIds;
-    });
+      const ptLat = lat + (i === 0 ? 0 : 0.0008);
+      const ptLng = lng + (i === 0 ? 0 : 0.0006);
+      const sessionId = randomUUID();
 
-    emitToCoordinators('incidents:updated', { ts: Date.now() });
-    res.status(201).json({
-      ok: true,
-      message: 'Spawned 2 nearby simulated SOS alerts (activating immediately via worker)',
-      spawned,
-    });
+      await sosSessions.insertOne({
+        _id: sessionId,
+        id: sessionId,
+        user_id: c.id,
+        incident_id: null,
+        status: 'ARMING',
+        trigger_source: 'SIMULATION',
+        escalation_timeout_sec: timeoutSec,
+        arming_expires_at: now,
+        escalate_at: null,
+        escalated_at: null,
+        acknowledged_at: null,
+        en_route_at: null,
+        resolved_at: null,
+        cancelled_at: null,
+        sharing_stopped_at: null,
+        last_lat: ptLat,
+        last_lng: ptLng,
+        last_battery_pct: 76 - i * 9,
+        created_at: now,
+        updated_at: now,
+      });
+
+      const tpId = randomUUID();
+      await telemetry.insertOne({
+        _id: tpId,
+        id: tpId,
+        sos_session_id: sessionId,
+        user_id: c.id,
+        lat: ptLat,
+        lng: ptLng,
+        accuracy_m: 7,
+        battery_pct: 76 - i * 9,
+        is_simulated: true,
+        recorded_at: now,
+      });
+
+      await activateSosSession(sessionId);
+      registerSimTrace({
+        sessionId,
+        userId: c.id,
+        batteryPct: 76 - i * 9,
+        speedMps: 1.5,
+        waypointIndex: 0,
+        waypoints: [
+          { lat: ptLat + 0.0002, lng: ptLng + 0.00015 },
+          { lat: ptLat + 0.0004, lng: ptLng + 0.00025 },
+          { lat: ptLat + 0.00015, lng: ptLng + 0.00005 },
+        ],
+      });
+      createdIds.push(sessionId);
+    }
+
+    res.json({ ok: true, sessionIds: createdIds });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to spawn simulated cluster' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
-apiRouter.post('/sim/fast-forward-escalation', requireAuth, async (_req, res) => {
+apiRouter.post('/sim/fast-forward-escalation', requireAuth, async (_req, res: Response) => {
   try {
-    const count = await withServiceDb(async (client) => {
-      const r = await client.query(
-        `UPDATE sos_sessions
-         SET escalate_at = NOW(), updated_at = NOW()
-         WHERE status = 'ACTIVE' AND escalated_at IS NULL`
-      );
-      return r.rowCount ?? 0;
-    });
-    res.json({ ok: true, fastForwardedCount: count });
+    const sosSessions = await col<SosSessionDoc>('sos_sessions');
+    const active = await sosSessions.find({ status: 'ACTIVE' }).toArray();
+    for (const s of active) {
+      await escalateSosSession(s.id);
+    }
+    res.json({ ok: true, escalatedCount: active.length });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to fast-forward escalation' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
 
-apiRouter.post('/sim/reset', requireAuth, async (_req, res) => {
+apiRouter.post('/sim/reset', requireAuth, async (_req, res: Response) => {
   try {
     clearAllSimTraces();
-    await withServiceDb(async (client) => {
-      await client.query(`DELETE FROM audit_logs`);
-      await client.query(`DELETE FROM safe_journeys`);
-      await client.query(`DELETE FROM responder_assignments`);
-      await client.query(`DELETE FROM telemetry_points`);
-      await client.query(`DELETE FROM sos_sessions`);
-      await client.query(`DELETE FROM incidents`);
-    });
-    emitToCoordinators('incidents:updated', { ts: Date.now() });
-    res.json({ ok: true, message: 'All demo SOS sessions, incidents, and journeys reset' });
+    const assignments = await col<ResponderAssignmentDoc>('responder_assignments');
+    const telemetry = await col<TelemetryPointDoc>('telemetry_points');
+    const auditLogs = await col<AuditLogDoc>('audit_logs');
+    const sosSessions = await col<SosSessionDoc>('sos_sessions');
+    const incidents = await col<IncidentDoc>('incidents');
+    const journeys = await col<SafeJourneyDoc>('safe_journeys');
+    const users = await col<UserDoc>('users');
+
+    await Promise.all([
+      assignments.deleteMany({}),
+      telemetry.deleteMany({}),
+      auditLogs.deleteMany({}),
+      sosSessions.deleteMany({}),
+      incidents.deleteMany({}),
+      journeys.deleteMany({}),
+    ]);
+
+    const allUsers = await users.find().toArray();
+    for (const u of allUsers) {
+      emitToUser(u.id, 'system:reset', {});
+    }
+    emitToCoordinators('incident:updated', { reset: true });
+    res.json({ ok: true });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to reset simulation state' });
+    res.status(500).json({ error: (err as Error).message });
   }
 });
