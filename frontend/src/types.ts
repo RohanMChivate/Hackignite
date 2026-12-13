@@ -77,6 +77,16 @@ export interface IncidentSummary {
   status?: string;
 }
 
+export interface DispatchLogEntry {
+  targetName: string;
+  phone: string;
+  tier: 'primary' | 'secondary';
+  channel: 'SMS' | 'CALL';
+  status: 'SENT' | 'FAILED' | 'SKIPPED';
+  providerSid: string | null;
+  detail: string;
+}
+
 export interface CitizenSosSession {
   id: string;
   userId: string;
@@ -99,6 +109,7 @@ export interface CitizenSosSession {
   lastHeadingDeg: number | null;
   offlineSmsPayload: string | null;
   createdAt: string;
+  dispatchLogs?: DispatchLogEntry[];
   trajectory: TelemetryPoint[];
   responders: SessionResponder[];
 }

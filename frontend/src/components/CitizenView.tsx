@@ -530,6 +530,43 @@ export function CitizenView({
                 ))}
               </div>
 
+              {/* Automated Simultaneous Call & SMS Dispatch Logs */}
+              <div className="space-y-2">
+                <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  Simultaneous Automated Call & SMS Dispatch (Twilio)
+                </div>
+                {!session?.dispatchLogs || session.dispatchLogs.length === 0 ? (
+                  <p className="text-xs text-slate-500">
+                    Dispatching simultaneous calls & SMS to all primary contacts...
+                  </p>
+                ) : (
+                  session.dispatchLogs.map((d, idx) => (
+                    <div
+                      key={`${d.phone}-${d.channel}-${idx}`}
+                      className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs"
+                    >
+                      <div className="pr-2">
+                        <div className="font-semibold text-white">
+                          {d.channel === 'CALL' ? '📞 Voice Call' : '💬 SMS'} → {d.targetName} ({d.phone})
+                        </div>
+                        <div className="text-[11px] text-slate-400">{d.detail}</div>
+                      </div>
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded uppercase shrink-0 ${
+                          d.status === 'SENT'
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : d.status === 'FAILED'
+                            ? 'bg-red-500/20 text-red-300'
+                            : 'bg-slate-800 text-slate-300'
+                        }`}
+                      >
+                        {d.status}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+
               {/* Stop Sharing & Resolve Control */}
               <button
                 onClick={handleStopSharing}

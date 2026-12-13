@@ -1,0 +1,9 @@
+node_modules/
+.expo/
+.expo-verify/
+dist/
+web-build/
+/ios
+/android
+*.tsbuildinfo
+*.log

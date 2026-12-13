@@ -673,12 +673,22 @@ apiRouter.get('/sos/my-active', requireAuth, async (req: AuthenticatedRequest, r
       };
     });
 
+    const auditLogs = await col<AuditLogDoc>('audit_logs');
+    const dispatchRows = await auditLogs
+      .find({ sos_session_id: session.id, event_type: 'TWILIO_DISPATCH' })
+      .sort({ created_at: 1 })
+      .toArray();
+    const dispatchLogs = dispatchRows.flatMap(
+      (r) => ((r.detail as { results?: unknown[] })?.results ?? [])
+    );
+
     res.json({
       session: {
         ...session,
         incident_code: inc?.code ?? null,
         telemetry: tpRows.reverse(),
         assignments: formattedAssignments,
+        dispatchLogs,
         offlineSmsPayload:
           session.last_lat !== null && session.last_lng !== null
             ? formatOfflineSmsPayload({

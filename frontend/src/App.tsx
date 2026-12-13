@@ -103,7 +103,7 @@ export default function App() {
       if (!offlineSimulated) {
         void refreshAll();
       }
-    }, 3000);
+    }, 15000);
     return () => clearInterval(poll);
   }, [token, refreshAll, offlineSimulated]);
 

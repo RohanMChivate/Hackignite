@@ -3,6 +3,7 @@ import { config } from './config.js';
 import {
   AuditLogDoc,
   col,
+  ExternalContactDoc,
   IncidentDoc,
   ResponderAssignmentDoc,
   SafeJourneyDoc,
@@ -16,6 +17,7 @@ import {
   computeCentroid,
   computeEtaSeconds,
   Coordinates,
+  formatOfflineSmsPayload,
   haversineMeters,
 } from './domain/geo.js';
 import {
@@ -23,6 +25,19 @@ import {
   findMatchingIncident,
 } from './domain/clustering.js';
 import { emitToCoordinators, emitToUser } from './realtime.js';
+import {
+  AlertPhoneTarget,
+  buildVoiceTwimlUrl,
+  dispatchSimultaneousAlerts,
+} from './services/twilioDispatcher.js';
+
+export interface PendingTwilioDispatch {
+  sessionId: string;
+  ownerUserId: string;
+  smsBody: string;
+  twimlUrl: string;
+  targets: AlertPhoneTarget[];
+}
 
 export interface SimTraceConfig {
   sessionId: string;
@@ -237,6 +252,116 @@ export async function activateSosSession(sessionId: string): Promise<void> {
     incidentId: cluster.incidentId,
     code: cluster.code,
   });
+
+  void fireTwilioDispatchForTier({
+    sessionId,
+    ownerUserId: session.user_id,
+    lat,
+    lng,
+    batteryPct: session.last_battery_pct ?? 85,
+    tier: 'primary',
+    incidentCode: cluster.code,
+  });
+}
+
+async function collectTierPhoneTargets(
+  ownerUserId: string,
+  tier: 'primary' | 'secondary'
+): Promise<AlertPhoneTarget[]> {
+  const trustedContacts = await col<TrustedContactDoc>('trusted_contacts');
+  const externalContacts = await col<ExternalContactDoc>('external_contacts');
+  const users = await col<UserDoc>('users');
+
+  const [tcList, ecList] = await Promise.all([
+    trustedContacts.find({ owner_user_id: ownerUserId, tier }).toArray(),
+    externalContacts.find({ owner_user_id: ownerUserId, tier }).toArray(),
+  ]);
+
+  const userIds = tcList.map((t) => t.contact_user_id);
+  const contactUsers =
+    userIds.length > 0 ? await users.find({ id: { $in: userIds } }).toArray() : [];
+  const uMap = new Map(contactUsers.map((u) => [u.id, u]));
+
+  const targets: AlertPhoneTarget[] = ecList.map((e) => ({
+    fullName: e.full_name,
+    phone: e.phone,
+    tier,
+  }));
+
+  for (const tc of tcList) {
+    const cu = uMap.get(tc.contact_user_id);
+    const phone = tc.override_phone || cu?.phone;
+    if (phone) {
+      targets.push({
+        fullName: cu?.full_name ?? 'Trusted Contact',
+        phone,
+        tier,
+      });
+    }
+  }
+
+  return targets;
+}
+
+async function fireTwilioDispatchForTier(params: {
+  sessionId: string;
+  ownerUserId: string;
+  lat: number;
+  lng: number;
+  batteryPct: number;
+  tier: 'primary' | 'secondary';
+  incidentCode: string;
+}): Promise<void> {
+  try {
+    const targets = await collectTierPhoneTargets(params.ownerUserId, params.tier);
+    if (targets.length === 0) return;
+
+    const users = await col<UserDoc>('users');
+    const owner = await users.findOne({ id: params.ownerUserId });
+    const ownerName = owner?.full_name ?? 'Citizen';
+
+    const baseSms = formatOfflineSmsPayload({
+      userName: ownerName,
+      lat: params.lat,
+      lng: params.lng,
+      batteryPct: params.batteryPct,
+      timestampIso: new Date().toISOString(),
+      sessionCode: params.incidentCode,
+    });
+    const smsBody = params.tier === 'secondary' ? `[ESCALATED] ${baseSms}` : baseSms;
+
+    const twimlUrl = buildVoiceTwimlUrl({
+      userName: ownerName,
+      batteryPct: params.batteryPct,
+      escalated: params.tier === 'secondary',
+    });
+
+    const results = await dispatchSimultaneousAlerts({
+      targets,
+      smsBody,
+      twimlUrl,
+      twilio: config.twilio,
+    });
+
+    const auditLogs = await col<AuditLogDoc>('audit_logs');
+    const logId = randomUUID();
+    await auditLogs.insertOne({
+      _id: logId,
+      id: logId,
+      sos_session_id: params.sessionId,
+      actor_user_id: params.ownerUserId,
+      event_type: 'TWILIO_DISPATCH',
+      detail: { results },
+      created_at: new Date(),
+    });
+
+    emitToUser(params.ownerUserId, 'sos:updated', {
+      sessionId: params.sessionId,
+      twilioDispatchCount: results.length,
+    });
+  } catch (err) {
+    console.error('[worker:twilioDispatch]', err);
+  }
 }
 
 export async function escalateSosSession(sessionId: string): Promise<void> {
@@ -306,8 +431,17 @@ export async function escalateSosSession(sessionId: string): Promise<void> {
       lng: session.last_lng,
     });
   }
-}
 
+  void fireTwilioDispatchForTier({
+    sessionId,
+    ownerUserId: session.user_id,
+    lat: session.last_lat ?? 15.3647,
+    lng: session.last_lng ?? 75.124,
+    batteryPct: session.last_battery_pct ?? 85,
+    tier: 'secondary',
+    incidentCode: 'ESC',
+  });
+}
 export async function getAuthorizedLiveReceivers(
   sessionId: string
 ): Promise<string[]> {
