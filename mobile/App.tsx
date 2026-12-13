@@ -485,7 +485,7 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: '#E2E8F0',
     backgroundColor: '#FFFFFF',
-    paddingBottom: 6,
+    paddingBottom: Platform.OS === 'android' ? 16 : 8,
     paddingTop: 8,
   },
   tabItem: { flex: 1, alignItems: 'center', gap: 3 },

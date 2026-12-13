@@ -11,6 +11,8 @@ import {
   UserProfile,
 } from './types';
 
+export const DEFAULT_BACKEND_URL = 'http://10.184.206.66:4000';
+
 export function detectDefaultServerUrl(): string {
   const hostUri =
     Constants.expoConfig?.hostUri ||
@@ -22,7 +24,7 @@ export function detectDefaultServerUrl(): string {
       return `http://${host}:4000`;
     }
   }
-  return 'http://10.184.206.66:4000';
+  return DEFAULT_BACKEND_URL;
 }
 
 export async function apiFetch<T>(

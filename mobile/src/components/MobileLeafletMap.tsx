@@ -62,7 +62,9 @@ export function MobileLeafletMap({
     ? [data.markers[0].lat, data.markers[0].lng]
     : (data.clusters.length ? [data.clusters[0].lat, data.clusters[0].lng] : [15.3647, 75.1240]);
   const map = L.map('map', { zoomControl: false, attributionControl: false }).setView(center, 16);
-  L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', { maxZoom: 19 }).addTo(map);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19
+  }).addTo(map);
   const bounds = [];
 
   for (const c of data.clusters) {
@@ -104,10 +106,12 @@ export function MobileLeafletMap({
     <View style={[styles.container, { height }]}>
       <WebView
         originWhitelist={['*']}
-        source={{ html }}
+        source={{ html, baseUrl: 'https://pulseguard.local/' }}
+        userAgent="PulseGuard-SOS/1.0 (Android)"
         style={styles.webview}
         javaScriptEnabled
         domStorageEnabled
+        mixedContentMode="always"
       />
     </View>
   );
