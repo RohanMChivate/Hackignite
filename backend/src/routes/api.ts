@@ -749,6 +749,17 @@ apiRouter.get('/sos/my-active', requireAuth, async (req: AuthenticatedRequest, r
         }
       }
 
+      const dispatchRes = await client.query<{
+        details: { results?: unknown[] };
+      }>(
+        `SELECT details
+         FROM audit_logs
+         WHERE session_id = $1 AND event_type = 'TWILIO_DISPATCH'
+         ORDER BY created_at ASC`,
+        [s.id]
+      );
+      const dispatchLogs = dispatchRes.rows.flatMap((r) => r.details?.results ?? []);
+
       return {
         session: {
           id: s.id,
@@ -772,6 +783,7 @@ apiRouter.get('/sos/my-active', requireAuth, async (req: AuthenticatedRequest, r
           lastHeadingDeg: s.last_heading_deg,
           offlineSmsPayload: s.offline_sms_payload,
           createdAt: s.created_at,
+          dispatchLogs,
           trajectory: trajRes.rows.map((t) => ({
             lat: t.lat,
             lng: t.lng,

@@ -14,6 +14,19 @@ import {
   findMatchingIncident,
 } from './domain/clustering.js';
 import { emitToCoordinators, emitToUser } from './realtime.js';
+import {
+  AlertPhoneTarget,
+  buildVoiceTwimlUrl,
+  dispatchSimultaneousAlerts,
+} from './services/twilioDispatcher.js';
+
+export interface PendingTwilioDispatch {
+  sessionId: string;
+  ownerUserId: string;
+  smsBody: string;
+  twimlUrl: string;
+  targets: AlertPhoneTarget[];
+}
 
 export interface SimTraceConfig {
   sessionId: string;
@@ -230,6 +243,32 @@ async function createTierAssignments(
   return created;
 }
 
+async function collectTierPhoneTargets(
+  client: PoolClient,
+  ownerUserId: string,
+  tier: 'primary' | 'secondary'
+): Promise<AlertPhoneTarget[]> {
+  const tcRes = await client.query<{ full_name: string; phone: string }>(
+    `SELECT cu.full_name, COALESCE(tc.override_phone, cu.phone) AS phone
+     FROM trusted_contacts tc
+     JOIN users cu ON cu.id = tc.contact_user_id
+     WHERE tc.owner_user_id = $1 AND tc.tier = $2`,
+    [ownerUserId, tier]
+  );
+
+  const ecRes = await client.query<{ full_name: string; phone: string }>(
+    `SELECT full_name, phone
+     FROM external_contacts
+     WHERE owner_user_id = $1 AND tier = $2`,
+    [ownerUserId, tier]
+  );
+
+  return [
+    ...ecRes.rows.map((r) => ({ fullName: r.full_name, phone: r.phone, tier })),
+    ...tcRes.rows.map((r) => ({ fullName: r.full_name, phone: r.phone, tier })),
+  ];
+}
+
 /**
  * Transitions an ARMING session into ACTIVE, clusters it into an incident,
  * and creates initial primary responder assignments.
@@ -242,6 +281,7 @@ export async function activateSosSession(
   incidentId: string;
   incidentCode: string;
   notifiedResponders: string[];
+  pendingDispatch: PendingTwilioDispatch;
 } | null> {
   const sesRes = await client.query<{
     id: string;
@@ -251,11 +291,15 @@ export async function activateSosSession(
     last_lng: number | null;
     last_battery: number | null;
     escalation_timeout_sec: number;
+    offline_sms_payload: string | null;
+    full_name: string;
   }>(
-    `SELECT id, user_id, status, last_lat, last_lng, last_battery, escalation_timeout_sec
-     FROM sos_sessions
-     WHERE id = $1 AND status = 'ARMING'
-     FOR UPDATE`,
+    `SELECT s.id, s.user_id, s.status, s.last_lat, s.last_lng, s.last_battery,
+            s.escalation_timeout_sec, s.offline_sms_payload, u.full_name
+     FROM sos_sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.id = $1 AND s.status = 'ARMING'
+     FOR UPDATE OF s`,
     [sessionId]
   );
 
@@ -263,6 +307,7 @@ export async function activateSosSession(
   const s = sesRes.rows[0];
   const lat = s.last_lat ?? 15.3647;
   const lng = s.last_lng ?? 75.124;
+  const bat = s.last_battery ?? 85;
 
   await client.query(
     `UPDATE sos_sessions
@@ -282,6 +327,17 @@ export async function activateSosSession(
     lng,
     'primary'
   );
+  const primaryTargets = await collectTierPhoneTargets(client, s.user_id, 'primary');
+  const smsBody =
+    s.offline_sms_payload ||
+    formatOfflineSmsPayload({
+      userName: s.full_name,
+      lat,
+      lng,
+      batteryPct: bat,
+      timestampIso: new Date().toISOString(),
+      sessionCode: incident.code,
+    });
 
   await client.query(
     `INSERT INTO audit_logs (session_id, actor_user_id, event_type, details)
@@ -293,6 +349,7 @@ export async function activateSosSession(
         incidentId: incident.incidentId,
         incidentCode: incident.code,
         primaryNotifiedCount: assigned.length,
+        primaryPhoneTargetsCount: primaryTargets.length,
       }),
     ]
   );
@@ -302,6 +359,13 @@ export async function activateSosSession(
     incidentId: incident.incidentId,
     incidentCode: incident.code,
     notifiedResponders: assigned.map((a) => a.responderUserId),
+    pendingDispatch: {
+      sessionId,
+      ownerUserId: s.user_id,
+      smsBody,
+      twimlUrl: buildVoiceTwimlUrl({ userName: s.full_name, batteryPct: bat, escalated: false }),
+      targets: primaryTargets,
+    },
   };
 }
 
@@ -315,6 +379,7 @@ export async function escalateSosSession(
   ownerUserId: string;
   incidentId: string | null;
   secondaryResponders: string[];
+  pendingDispatch: PendingTwilioDispatch;
 } | null> {
   const sesRes = await client.query<{
     id: string;
@@ -323,13 +388,18 @@ export async function escalateSosSession(
     status: string;
     last_lat: number | null;
     last_lng: number | null;
+    last_battery: number | null;
+    offline_sms_payload: string | null;
+    full_name: string;
   }>(
-    `SELECT id, user_id, incident_id, status, last_lat, last_lng
-     FROM sos_sessions
-     WHERE id = $1
-       AND status = 'ACTIVE'
-       AND escalated_at IS NULL
-     FOR UPDATE`,
+    `SELECT s.id, s.user_id, s.incident_id, s.status, s.last_lat, s.last_lng,
+            s.last_battery, s.offline_sms_payload, u.full_name
+     FROM sos_sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.id = $1
+       AND s.status = 'ACTIVE'
+       AND s.escalated_at IS NULL
+     FOR UPDATE OF s`,
     [sessionId]
   );
 
@@ -337,6 +407,7 @@ export async function escalateSosSession(
   const s = sesRes.rows[0];
   const lat = s.last_lat ?? 15.3647;
   const lng = s.last_lng ?? 75.124;
+  const bat = s.last_battery ?? 85;
 
   await client.query(
     `UPDATE sos_sessions
@@ -355,6 +426,17 @@ export async function escalateSosSession(
     lng,
     'secondary'
   );
+  const secondaryTargets = await collectTierPhoneTargets(client, s.user_id, 'secondary');
+  const smsBody =
+    s.offline_sms_payload ||
+    formatOfflineSmsPayload({
+      userName: s.full_name,
+      lat,
+      lng,
+      batteryPct: bat,
+      timestampIso: new Date().toISOString(),
+      sessionCode: 'ESC',
+    });
 
   await client.query(
     `INSERT INTO audit_logs (session_id, actor_user_id, event_type, details)
@@ -362,7 +444,10 @@ export async function escalateSosSession(
     [
       sessionId,
       s.user_id,
-      JSON.stringify({ secondaryNotifiedCount: assigned.length }),
+      JSON.stringify({
+        secondaryNotifiedCount: assigned.length,
+        secondaryPhoneTargetsCount: secondaryTargets.length,
+      }),
     ]
   );
 
@@ -370,6 +455,13 @@ export async function escalateSosSession(
     ownerUserId: s.user_id,
     incidentId: s.incident_id,
     secondaryResponders: assigned.map((a) => a.responderUserId),
+    pendingDispatch: {
+      sessionId,
+      ownerUserId: s.user_id,
+      smsBody: `[ESCALATED] ${smsBody}`,
+      twimlUrl: buildVoiceTwimlUrl({ userName: s.full_name, batteryPct: bat, escalated: true }),
+      targets: secondaryTargets,
+    },
   };
 }
 
@@ -434,6 +526,7 @@ export async function updateAssignmentDistances(
 
 async function runWorkerTick(): Promise<void> {
   const notifications: Array<{ userId: string; event: string; payload: unknown }> = [];
+  const pendingDispatches: PendingTwilioDispatch[] = [];
   let notifyCoordinator = false;
 
   try {
@@ -447,6 +540,7 @@ async function runWorkerTick(): Promise<void> {
         const res = await activateSosSession(client, row.id);
         if (res) {
           notifyCoordinator = true;
+          pendingDispatches.push(res.pendingDispatch);
           notifications.push({
             userId: res.ownerUserId,
             event: 'sos:updated',
@@ -479,6 +573,7 @@ async function runWorkerTick(): Promise<void> {
         const res = await escalateSosSession(client, row.id);
         if (res) {
           notifyCoordinator = true;
+          pendingDispatches.push(res.pendingDispatch);
           notifications.push({
             userId: res.ownerUserId,
             event: 'sos:updated',
@@ -570,6 +665,7 @@ async function runWorkerTick(): Promise<void> {
         const activated = await activateSosSession(client, sessionId);
         if (activated) {
           notifyCoordinator = true;
+          pendingDispatches.push(activated.pendingDispatch);
           notifications.push({
             userId: activated.ownerUserId,
             event: 'sos:updated',
@@ -702,6 +798,32 @@ async function runWorkerTick(): Promise<void> {
     }
     if (notifyCoordinator) {
       emitToCoordinators('incidents:updated', { ts: Date.now() });
+    }
+
+    // Fire simultaneous Twilio SMS & Voice Calls outside DB transaction locks
+    if (pendingDispatches.length > 0) {
+      await Promise.all(
+        pendingDispatches.map(async (job) => {
+          if (job.targets.length === 0) return;
+          const results = await dispatchSimultaneousAlerts({
+            targets: job.targets,
+            smsBody: job.smsBody,
+            twimlUrl: job.twimlUrl,
+            twilio: config.twilio,
+          });
+          await withServiceDb(async (client) => {
+            await client.query(
+              `INSERT INTO audit_logs (session_id, actor_user_id, event_type, details)
+               VALUES ($1, $2, 'TWILIO_DISPATCH', $3::jsonb)`,
+              [job.sessionId, job.ownerUserId, JSON.stringify({ results })]
+            );
+          });
+          emitToUser(job.ownerUserId, 'sos:updated', {
+            sessionId: job.sessionId,
+            twilioDispatchCount: results.length,
+          });
+        })
+      );
     }
   } catch (err) {
     console.error('[WorkerTickError]', err);

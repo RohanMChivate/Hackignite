@@ -6,6 +6,8 @@ dist/
 build/
 .expo/
 .expo-verify/
+mobile/android/
+mobile/ios/
 
 # Environment & local secrets
 .env

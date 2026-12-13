@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   ScrollView,
@@ -13,8 +13,11 @@ import { mobileApi } from '../api';
 import { MobileLeafletMap, MobileMapMarker } from '../components/MobileLeafletMap';
 import {
   callPhoneNumber,
+  checkAndRequestSimPermissions,
+  dispatchSilentSimEmergency,
   hapticHeavyTap,
   hapticWarning,
+  LocalSimDispatchLog,
   readDeviceBatteryPct,
   readDeviceGps,
   sendNativeSms,
@@ -59,6 +62,14 @@ export function CitizenScreen({
   const [batteryPct, setBatteryPct] = useState(85);
   const [busy, setBusy] = useState(false);
   const [nowMs, setNowMs] = useState(Date.now());
+  const [simPerms, setSimPerms] = useState({
+    nativeModuleAvailable: false,
+    smsGranted: false,
+    callGranted: false,
+  });
+  const [localSimLogs, setLocalSimLogs] = useState<LocalSimDispatchLog[]>([]);
+  const primarySimFiredRef = useRef<Set<string>>(new Set());
+  const secondarySimFiredRef = useRef<Set<string>>(new Set());
 
   // Custom phone contact inputs
   const [extName, setExtName] = useState('');
@@ -74,9 +85,11 @@ export function CitizenScreen({
     return () => clearInterval(t);
   }, []);
 
-  // Read real Android battery & GPS on mount
+  // Read real Android battery, GPS & SIM permissions on mount
   useEffect(() => {
     void (async () => {
+      const perms = await checkAndRequestSimPermissions();
+      setSimPerms(perms);
       const bat = await readDeviceBatteryPct();
       setBatteryPct(bat);
       const gps = await readDeviceGps();
@@ -90,6 +103,62 @@ export function CitizenScreen({
   const isSessionOpen =
     session &&
     ['ARMING', 'ACTIVE', 'ESCALATED', 'ACKNOWLEDGED', 'EN_ROUTE'].includes(session.status);
+
+  // Automatic silent SIM SMS + direct Call when SOS transitions from ARMING -> ACTIVE / ESCALATED
+  useEffect(() => {
+    if (!session || !isSessionOpen || session.status === 'ARMING') return;
+
+    const primaryPhones = [
+      ...externalContacts.filter((c) => c.tier === 'primary').map((c) => c.phone),
+      ...trustedContacts.filter((c) => c.tier === 'primary').map((c) => c.phone),
+    ];
+    const secondaryPhones = [
+      ...externalContacts.filter((c) => c.tier === 'secondary').map((c) => c.phone),
+      ...trustedContacts.filter((c) => c.tier === 'secondary').map((c) => c.phone),
+    ];
+
+    const curLat = session.lastLat ?? lat;
+    const curLng = session.lastLng ?? lng;
+    const curBat = session.lastBattery ?? batteryPct;
+    const smsText =
+      session.offlineSmsPayload ||
+      `SOS! ${user.fullName} needs help. GPS:${curLat.toFixed(5)},${curLng.toFixed(5)} Bat:${curBat}% https://maps.google.com/?q=${curLat.toFixed(5)},${curLng.toFixed(5)}`;
+
+    if (!primarySimFiredRef.current.has(session.id)) {
+      primarySimFiredRef.current.add(session.id);
+      void (async () => {
+        const res = await dispatchSilentSimEmergency({
+          phones: primaryPhones,
+          smsMessage: smsText,
+          placeCall: true,
+        });
+        setLocalSimLogs(res);
+      })();
+    }
+
+    if (session.escalatedAt && !secondarySimFiredRef.current.has(session.id)) {
+      secondarySimFiredRef.current.add(session.id);
+      if (secondaryPhones.length > 0) {
+        void (async () => {
+          const res = await dispatchSilentSimEmergency({
+            phones: secondaryPhones,
+            smsMessage: `[ESCALATED] ${smsText}`,
+            placeCall: false,
+          });
+          setLocalSimLogs((prev) => [...prev, ...res]);
+        })();
+      }
+    }
+  }, [
+    session,
+    isSessionOpen,
+    externalContacts,
+    trustedContacts,
+    lat,
+    lng,
+    batteryPct,
+    user.fullName,
+  ]);
 
   // Stream real device GPS + battery while SOS is active (when not offline & not simulated trace)
   useEffect(() => {
@@ -333,6 +402,32 @@ export function CitizenScreen({
 
   return (
     <ScrollView style={styles.scroll} contentContainerStyle={styles.container}>
+      {/* Native SIM Module Status */}
+      <View style={styles.card}>
+        <View style={styles.rowBetween}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.cardTitle}>
+              {simPerms.nativeModuleAvailable
+                ? 'Native Android SIM Mode (APK)'
+                : 'Expo Go Mode (Build .apk for Silent SIM)'}
+            </Text>
+            <Text style={styles.mutedText}>
+              {simPerms.nativeModuleAvailable
+                ? `SMS: ${simPerms.smsGranted ? 'Granted' : 'Denied'} • Auto-Call: ${simPerms.callGranted ? 'Granted' : 'Denied'}`
+                : 'Expo Go blocks silent SEND_SMS & CALL_PHONE. Build APK with EAS to send without opening SMS/Dialer.'}
+            </Text>
+          </View>
+          {simPerms.nativeModuleAvailable && (!simPerms.smsGranted || !simPerms.callGranted) && (
+            <TouchableOpacity
+              onPress={() => void checkAndRequestSimPermissions().then(setSimPerms)}
+              style={styles.miniCallBtn}
+            >
+              <Text style={styles.miniCallText}>Grant</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      </View>
+
       {/* Offline Data Drop Switch */}
       <View style={styles.card}>
         <View style={styles.rowBetween}>
@@ -413,13 +508,85 @@ export function CitizenScreen({
               </Text>
             )}
 
-            {/* Real Android Call & SMS Buttons */}
+            {/* Local Native SIM SMS + Call Status */}
+            {localSimLogs.length > 0 && (
+              <>
+                <Text style={styles.subHeader}>Direct Phone SIM Dispatch (No App Popup)</Text>
+                {localSimLogs.map((l, idx) => (
+                  <View key={`${l.phone}-${l.channel}-${idx}`} style={styles.responderRow}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.itemTitle}>
+                        {l.channel === 'SIM_CALL' ? '📞 Direct Call' : '📲 Silent SIM SMS'} → {l.phone}
+                      </Text>
+                      <Text style={styles.mutedText}>{l.detail}</Text>
+                    </View>
+                    <Text
+                      style={[
+                        styles.miniCallText,
+                        {
+                          backgroundColor:
+                            l.status === 'SENT' || l.status === 'DIALING'
+                              ? '#059669'
+                              : l.status === 'FALLBACK'
+                              ? '#d97706'
+                              : '#dc2626',
+                          paddingHorizontal: 8,
+                          paddingVertical: 4,
+                          borderRadius: 6,
+                        },
+                      ]}
+                    >
+                      {l.status}
+                    </Text>
+                  </View>
+                ))}
+              </>
+            )}
+
+            {/* Simultaneous Automated Twilio Call & SMS Receipts */}
+            <Text style={styles.subHeader}>Automated Simultaneous Call & SMS Dispatch</Text>
+            {!session?.dispatchLogs || session.dispatchLogs.length === 0 ? (
+              <Text style={styles.mutedText}>
+                Dispatching simultaneous Calls & SMS to all primary contacts...
+              </Text>
+            ) : (
+              session.dispatchLogs.map((d, idx) => (
+                <View key={`${d.phone}-${d.channel}-${idx}`} style={styles.responderRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.itemTitle}>
+                      {d.channel === 'CALL' ? '📞 Call' : '💬 SMS'} → {d.targetName} ({d.phone})
+                    </Text>
+                    <Text style={styles.mutedText}>{d.detail}</Text>
+                  </View>
+                  <Text
+                    style={[
+                      styles.miniCallText,
+                      {
+                        backgroundColor:
+                          d.status === 'SENT'
+                            ? '#059669'
+                            : d.status === 'FAILED'
+                            ? '#dc2626'
+                            : '#334155',
+                        paddingHorizontal: 8,
+                        paddingVertical: 4,
+                        borderRadius: 6,
+                      },
+                    ]}
+                  >
+                    {d.status}
+                  </Text>
+                </View>
+              ))
+            )}
+
+            {/* Offline Cellular Fallback Buttons */}
             <View style={styles.actionGrid}>
               <TouchableOpacity onPress={handleCallPrimary} style={styles.callBtn}>
-                <Text style={styles.actionBtnText}>📞 Call Primary</Text>
+                <Text style={styles.actionBtnText}>📞 Manual Call</Text>
               </TouchableOpacity>
               <TouchableOpacity onPress={handleSendSmsNow} style={styles.smsBtn}>
-                <Text style={styles.actionBtnTextDark}>💬 Send SMS Alert</Text>
+                <Text style={styles.actionBtnTextDark}>💬 Offline SMS</Text>
               </TouchableOpacity>
             </View>
 

@@ -13,7 +13,12 @@
       "package": "com.hackignite.pulseguard",
       "permissions": [
         "ACCESS_FINE_LOCATION",
-        "ACCESS_COARSE_LOCATION"
+        "ACCESS_COARSE_LOCATION",
+        "SEND_SMS",
+        "CALL_PHONE",
+        "READ_PHONE_STATE",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_FINE_LOCATION"
       ],
       "adaptiveIcon": {
         "backgroundColor": "#090d16",
@@ -29,7 +34,14 @@
         {
           "locationWhenInUsePermission": "PulseGuard needs live GPS coordinates to share your location with authorized trusted responders during an SOS."
         }
-      ]
-    ]
+      ],
+      "./plugins/withCleartextAndSimPerms"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "8ce0094a-bbb5-44b0-b00d-91ffc3cb7c0a"
+      }
+    },
+    "owner": "prajwalpatil2233"
   }
 }

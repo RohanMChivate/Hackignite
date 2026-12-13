@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
+  Platform,
   SafeAreaView,
   ScrollView,
   StatusBar,
@@ -107,7 +108,7 @@ export default function App() {
       if (!offlineSimulated) {
         void refreshAll();
       }
-    }, 3500);
+    }, 15000);
     return () => clearInterval(timer);
   }, [token, offlineSimulated, refreshAll]);
 
@@ -342,7 +343,11 @@ export default function App() {
 }
 
 const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: '#020617' },
+  safe: {
+    flex: 1,
+    backgroundColor: '#020617',
+    paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight ?? 28) : 0,
+  },
   loginContainer: { padding: 18, gap: 14, paddingBottom: 40 },
   brandTag: { color: '#fca5a5', fontWeight: '800', fontSize: 11, letterSpacing: 1 },
   brandTitle: { color: '#ffffff', fontWeight: '900', fontSize: 28 },

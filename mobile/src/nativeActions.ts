@@ -1,8 +1,163 @@
-import { Alert, Linking, Platform } from 'react-native';
+import { Alert, Linking, PermissionsAndroid, Platform } from 'react-native';
 import * as Battery from 'expo-battery';
 import * as Haptics from 'expo-haptics';
 import * as Location from 'expo-location';
 import * as SMS from 'expo-sms';
+import {
+  isSimEmergencyAvailable,
+  placeDirectSimCall,
+  sendSilentSimSmsBatch,
+} from '../modules/sim-emergency';
+
+export interface LocalSimDispatchLog {
+  phone: string;
+  channel: 'SIM_SMS' | 'SIM_CALL';
+  status: 'SENT' | 'DIALING' | 'FALLBACK' | 'FAILED';
+  detail: string;
+}
+
+const SEED_PLACEHOLDER_DIGITS = new Set([
+  '919845011001',
+  '919845011002',
+  '919845022001',
+  '919845022002',
+  '919845022003',
+  '919845033001',
+]);
+
+export function filterRealPhones(phones: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of phones) {
+    const clean = raw.replace(/[^\d+]/g, '');
+    const digits = clean.replace(/\D/g, '');
+    if (!clean || SEED_PLACEHOLDER_DIGITS.has(digits)) continue;
+    const normalized = clean.startsWith('+')
+      ? clean
+      : digits.length === 10
+      ? `+91${digits}`
+      : `+${digits}`;
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+export async function checkAndRequestSimPermissions(): Promise<{
+  nativeModuleAvailable: boolean;
+  smsGranted: boolean;
+  callGranted: boolean;
+}> {
+  const nativeModuleAvailable = isSimEmergencyAvailable();
+  if (Platform.OS !== 'android') {
+    return { nativeModuleAvailable, smsGranted: false, callGranted: false };
+  }
+
+  const res = await PermissionsAndroid.requestMultiple([
+    PermissionsAndroid.PERMISSIONS.SEND_SMS,
+    PermissionsAndroid.PERMISSIONS.CALL_PHONE,
+    PermissionsAndroid.PERMISSIONS.READ_PHONE_STATE,
+  ]);
+
+  return {
+    nativeModuleAvailable,
+    smsGranted: res[PermissionsAndroid.PERMISSIONS.SEND_SMS] === PermissionsAndroid.RESULTS.GRANTED,
+    callGranted: res[PermissionsAndroid.PERMISSIONS.CALL_PHONE] === PermissionsAndroid.RESULTS.GRANTED,
+  };
+}
+
+export async function dispatchSilentSimEmergency(params: {
+  phones: string[];
+  smsMessage: string;
+  placeCall: boolean;
+}): Promise<LocalSimDispatchLog[]> {
+  const targets = filterRealPhones(params.phones);
+  if (targets.length === 0) {
+    return [
+      {
+        phone: '--',
+        channel: 'SIM_SMS',
+        status: 'FAILED',
+        detail: 'No real phone numbers configured (seed numbers skipped).',
+      },
+    ];
+  }
+
+  const logs: LocalSimDispatchLog[] = [];
+
+  if (isSimEmergencyAvailable()) {
+    const perms = await checkAndRequestSimPermissions();
+
+    if (perms.smsGranted) {
+      try {
+        const smsRes = await sendSilentSimSmsBatch(targets, params.smsMessage);
+        for (const r of smsRes) {
+          logs.push({
+            phone: r.phone,
+            channel: 'SIM_SMS',
+            status: r.status,
+            detail: r.detail,
+          });
+        }
+      } catch (e) {
+        logs.push({
+          phone: targets.join(', '),
+          channel: 'SIM_SMS',
+          status: 'FAILED',
+          detail: (e as Error).message,
+        });
+      }
+    } else {
+      logs.push({
+        phone: targets.join(', '),
+        channel: 'SIM_SMS',
+        status: 'FAILED',
+        detail: 'SEND_SMS permission denied in Android settings.',
+      });
+    }
+
+    if (params.placeCall) {
+      if (perms.callGranted) {
+        try {
+          const cRes = await placeDirectSimCall(targets[0]);
+          logs.push({
+            phone: cRes.phone,
+            channel: 'SIM_CALL',
+            status: 'DIALING',
+            detail: 'Direct SIM call placed via ACTION_CALL',
+          });
+        } catch (e) {
+          logs.push({
+            phone: targets[0],
+            channel: 'SIM_CALL',
+            status: 'FAILED',
+            detail: (e as Error).message,
+          });
+        }
+      } else {
+        logs.push({
+          phone: targets[0],
+          channel: 'SIM_CALL',
+          status: 'FAILED',
+          detail: 'CALL_PHONE permission denied in Android settings.',
+        });
+      }
+    }
+
+    return logs;
+  }
+
+  // Fallback when running inside Expo Go (no custom Kotlin module compiled)
+  logs.push({
+    phone: targets.join(', '),
+    channel: 'SIM_SMS',
+    status: 'FALLBACK',
+    detail: 'Running in Expo Go — install the built .apk for silent background SIM SMS & Call.',
+  });
+  return logs;
+}
 
 export async function callPhoneNumber(phone: string): Promise<void> {
   const cleaned = phone.replace(/[^\d+]/g, '');
@@ -10,6 +165,15 @@ export async function callPhoneNumber(phone: string): Promise<void> {
     Alert.alert('Missing Phone Number', 'No phone number configured for this contact.');
     return;
   }
+
+  if (isSimEmergencyAvailable()) {
+    const perms = await checkAndRequestSimPermissions();
+    if (perms.callGranted) {
+      await placeDirectSimCall(cleaned);
+      return;
+    }
+  }
+
   const url = `tel:${cleaned}`;
   const supported = await Linking.canOpenURL(url);
   if (!supported) {
@@ -20,10 +184,18 @@ export async function callPhoneNumber(phone: string): Promise<void> {
 }
 
 export async function sendNativeSms(recipients: string[], message: string): Promise<boolean> {
-  const cleaned = recipients.map((r) => r.replace(/[^\d+]/g, '')).filter(Boolean);
+  const cleaned = filterRealPhones(recipients);
   if (cleaned.length === 0) {
-    Alert.alert('No SMS Recipients', 'Add a trusted contact phone number first.');
+    Alert.alert('No SMS Recipients', 'Add a real trusted contact phone number first.');
     return false;
+  }
+
+  if (isSimEmergencyAvailable()) {
+    const perms = await checkAndRequestSimPermissions();
+    if (perms.smsGranted) {
+      await sendSilentSimSmsBatch(cleaned, message);
+      return true;
+    }
   }
 
   const isAvailable = await SMS.isAvailableAsync();
@@ -32,7 +204,6 @@ export async function sendNativeSms(recipients: string[], message: string): Prom
     return true;
   }
 
-  // Fallback to sms: URI scheme
   const sep = Platform.OS === 'ios' ? '&' : '?';
   const smsUrl = `sms:${cleaned[0]}${sep}body=${encodeURIComponent(message)}`;
   const canOpen = await Linking.canOpenURL(smsUrl);
