@@ -12,11 +12,12 @@ import {
   View,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Ionicons } from '@expo/vector-icons';
 import { createScopedSocket, detectDefaultServerUrl, mobileApi } from './src/api';
 import { CitizenScreen } from './src/screens/CitizenScreen';
-import { IncidentsScreen } from './src/screens/IncidentsScreen';
-import { ResponderScreen } from './src/screens/ResponderScreen';
-import { SimScreen } from './src/screens/SimScreen';
+import { ContactsScreen } from './src/screens/ContactsScreen';
+import { MapAlertsScreen } from './src/screens/MapAlertsScreen';
+import { ProfileScreen } from './src/screens/ProfileScreen';
 import {
   CitizenSosSession,
   DemoAccount,
@@ -28,7 +29,7 @@ import {
   UserProfile,
 } from './src/types';
 
-type Tab = 'citizen' | 'responder' | 'incidents' | 'sim';
+type Tab = 'home' | 'map' | 'contacts' | 'profile';
 
 export default function App() {
   const [serverUrl, setServerUrl] = useState<string>(detectDefaultServerUrl);
@@ -42,7 +43,7 @@ export default function App() {
   const [alerts, setAlerts] = useState<ResponderAlert[]>([]);
   const [incidents, setIncidents] = useState<IncidentClusterView[]>([]);
 
-  const [tab, setTab] = useState<Tab>('citizen');
+  const [tab, setTab] = useState<Tab>('home');
   const [offlineSimulated, setOfflineSimulated] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
 
@@ -55,17 +56,7 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       const savedUrl = await AsyncStorage.getItem('pg_server_url');
-      if (
-        savedUrl &&
-        savedUrl !== 'http://192.168.1.34:4000' &&
-        savedUrl !== 'http://192.168.1.40:4000' &&
-        savedUrl !== 'https://light-sites-float.loca.lt' &&
-        savedUrl !== 'https://84826b373fedee.app.lhr.life' &&
-        savedUrl !== 'https://3a9bc0d72eb21b.app.lhr.life' &&
-        savedUrl !== 'https://1e738f631cc4cb.app.lhr.life' &&
-        savedUrl !== 'https://34d77152f4b01a.app.lhr.life' &&
-        savedUrl !== 'https://9afe7679433dfe.app.lhr.life'
-      ) {
+      if (savedUrl) {
         setServerUrl(savedUrl);
       }
       const savedToken = await AsyncStorage.getItem('pg_token');
@@ -78,7 +69,7 @@ export default function App() {
       const res = await mobileApi.getDemoAccounts(url);
       setDemoAccounts(res.accounts);
     } catch {
-      // Backend might be unreachable on current URL until edited
+      // Backend unreachable on current URL
     }
   }, []);
 
@@ -133,9 +124,23 @@ export default function App() {
     socket.on('connect', () => setWsConnected(true));
     socket.on('disconnect', () => setWsConnected(false));
 
-    socket.on('sos:updated', () => {
-      void refreshAll();
-    });
+    socket.on('sos:activated', () => void refreshAll());
+    socket.on('sos:escalated', () => void refreshAll());
+    socket.on('sos:status_changed', () => void refreshAll());
+    socket.on('sos:revoked', () => void refreshAll());
+    socket.on('sos:updated', () => void refreshAll());
+    socket.on('system:reset', () => void refreshAll());
+
+    socket.on(
+      'sos:alert_received',
+      (payload: { incidentCode?: string; tier?: string }) => {
+        Alert.alert(
+          payload?.tier === 'secondary' ? 'ESCALATED SOS ALERT' : 'URGENT SOS ALERT',
+          `An authorized contact needs help immediately.`
+        );
+        void refreshAll();
+      }
+    );
 
     socket.on(
       'responder:alert',
@@ -156,6 +161,7 @@ export default function App() {
     );
 
     socket.on('telemetry:update', () => void refreshAll());
+    socket.on('incident:updated', () => void refreshAll());
     socket.on('incidents:updated', () => void refreshAll());
 
     return () => {
@@ -172,13 +178,15 @@ export default function App() {
       notifiedIncidentsRef.current.clear();
       setToken(res.token);
       setUser(res.user);
-      if (res.user.role === 'responder') setTab('responder');
-      else if (res.user.role === 'coordinator') setTab('incidents');
-      else setTab('citizen');
+      if (res.user.role === 'responder' || res.user.role === 'coordinator') {
+        setTab('map');
+      } else {
+        setTab('home');
+      }
     } catch (err) {
       Alert.alert(
         'Connection / Login Error',
-        `${(err as Error).message}\n\nVerify your phone & PC are on the same Wi-Fi and Backend URL (${serverUrl}) is reachable.`
+        `${(err as Error).message}\n\nCheck Backend Server URL (${serverUrl}).`
       );
     } finally {
       setLoading(false);
@@ -195,25 +203,35 @@ export default function App() {
     setIncidents([]);
   }
 
+  async function handleUpdateServerUrl(url: string) {
+    setServerUrl(url);
+    await AsyncStorage.setItem('pg_server_url', url);
+  }
+
+  // Clean Light SOS Emergency Login Screen (matching reference branding)
   if (!token || !user) {
     return (
       <SafeAreaView style={styles.safe}>
-        <StatusBar barStyle="light-content" />
+        <StatusBar barStyle="dark-content" />
         <ScrollView contentContainerStyle={styles.loginContainer}>
-          <Text style={styles.brandTag}>HACKIGNITE PS04 • ANDROID APP</Text>
-          <Text style={styles.brandTitle}>PulseGuard SOS</Text>
-          <Text style={styles.brandSub}>
-            Real GPS, Battery, Phone Dialer & Native SMS Fallback wired to PostgreSQL RLS.
-          </Text>
+          <View style={styles.logoHeader}>
+            <View style={styles.logoShield}>
+              <Ionicons name="shield-checkmark" size={30} color="#FFFFFF" />
+            </View>
+            <View>
+              <Text style={styles.brandTitle}>SOS Emergency</Text>
+              <Text style={styles.brandSub}>Be Safe. Get Help. Instantly.</Text>
+            </View>
+          </View>
 
           <View style={styles.card}>
-            <Text style={styles.label}>Backend Server URL (PC Wi-Fi IP)</Text>
+            <Text style={styles.label}>Backend Server URL</Text>
             <TextInput
               value={serverUrl}
               onChangeText={setServerUrl}
               autoCapitalize="none"
-              placeholder="https://bumpy-results-raise.loca.lt"
-              placeholderTextColor="#64748b"
+              placeholder="http://10.184.206.66:4000"
+              placeholderTextColor="#94A3B8"
               style={styles.input}
             />
             <TouchableOpacity
@@ -244,15 +262,15 @@ export default function App() {
               disabled={loading}
               style={styles.loginBtn}
             >
-              <Text style={styles.loginBtnText}>{loading ? 'Connecting...' : 'Sign In'}</Text>
+              <Text style={styles.loginBtnText}>{loading ? 'Signing in...' : 'Sign In'}</Text>
             </TouchableOpacity>
           </View>
 
           <View style={styles.card}>
-            <Text style={styles.sectionTitle}>1-Tap Demo Accounts (Pass: demo1234)</Text>
+            <Text style={styles.sectionTitle}>Quick Demo Accounts (Pass: demo1234)</Text>
             {demoAccounts.length === 0 ? (
               <Text style={styles.mutedText}>
-                Tap "Test Server Connection" above after ensuring Wi-Fi & port 4000 are open.
+                Tap "Test Server Connection" after verifying server URL.
               </Text>
             ) : (
               demoAccounts.map((acc) => (
@@ -277,25 +295,11 @@ export default function App() {
 
   return (
     <SafeAreaView style={styles.safe}>
-      <StatusBar barStyle="light-content" />
+      <StatusBar barStyle="dark-content" />
 
-      {/* Header */}
-      <View style={styles.header}>
-        <View>
-          <Text style={styles.headerTitle}>PulseGuard • {user.fullName}</Text>
-          <Text style={styles.headerSub}>
-            {wsConnected && !offlineSimulated ? '● LIVE RLS STREAM' : '● OFFLINE / SMS MODE'} •{' '}
-            {user.role.toUpperCase()}
-          </Text>
-        </View>
-        <TouchableOpacity onPress={handleLogout} style={styles.logoutBtn}>
-          <Text style={styles.logoutText}>Sign Out</Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* Active Screen */}
+      {/* Main Content */}
       <View style={{ flex: 1 }}>
-        {tab === 'citizen' && (
+        {tab === 'home' && (
           <CitizenScreen
             serverUrl={serverUrl}
             token={token}
@@ -304,52 +308,99 @@ export default function App() {
             externalContacts={externalContacts}
             session={session}
             journey={journey}
+            alertCount={alerts.length}
             offlineSimulated={offlineSimulated}
             onToggleOffline={setOfflineSimulated}
+            onOpenAlerts={() => setTab('map')}
+            onOpenContacts={() => setTab('contacts')}
             onRefresh={refreshAll}
           />
         )}
-        {tab === 'responder' && (
-          <ResponderScreen
+        {tab === 'map' && (
+          <MapAlertsScreen
             serverUrl={serverUrl}
             token={token}
             user={user}
             alerts={alerts}
+            incidents={incidents}
             onRefresh={refreshAll}
           />
         )}
-        {tab === 'incidents' && <IncidentsScreen incidents={incidents} />}
-        {tab === 'sim' && (
-          <SimScreen
+        {tab === 'contacts' && (
+          <ContactsScreen
             serverUrl={serverUrl}
             token={token}
+            user={user}
+            trustedContacts={trustedContacts}
+            externalContacts={externalContacts}
+            onRefresh={refreshAll}
+          />
+        )}
+        {tab === 'profile' && (
+          <ProfileScreen
+            serverUrl={serverUrl}
+            onChangeServerUrl={(u) => void handleUpdateServerUrl(u)}
+            token={token}
+            user={user}
             demoAccounts={demoAccounts}
-            currentUserId={user.id}
             onSwitchAccount={(e) => handleLogin(e, 'demo1234')}
             onRefresh={refreshAll}
+            onLogout={handleLogout}
           />
         )}
       </View>
 
-      {/* Bottom Tab Bar */}
+      {/* Clean White 4-Tab Bottom Navigation Bar (matches reference image) */}
       <View style={styles.tabBar}>
-        <TouchableOpacity onPress={() => setTab('citizen')} style={styles.tabItem}>
-          <Text style={[styles.tabText, tab === 'citizen' && styles.tabActiveRed]}>SOS</Text>
+        <TouchableOpacity onPress={() => setTab('home')} style={styles.tabItem}>
+          <Ionicons
+            name={tab === 'home' ? 'home' : 'home-outline'}
+            size={21}
+            color={tab === 'home' ? '#EF4444' : '#94A3B8'}
+          />
+          <Text style={[styles.tabText, tab === 'home' && styles.tabTextActive]}>Home</Text>
         </TouchableOpacity>
-        <TouchableOpacity onPress={() => setTab('responder')} style={styles.tabItem}>
-          <Text style={[styles.tabText, tab === 'responder' && styles.tabActiveBlue]}>
-            Alerts ({alerts.length})
+
+        <TouchableOpacity onPress={() => setTab('map')} style={styles.tabItem}>
+          <View>
+            <Ionicons
+              name={tab === 'map' ? 'map' : 'map-outline'}
+              size={21}
+              color={tab === 'map' ? '#EF4444' : '#94A3B8'}
+            />
+            {alerts.length > 0 && <View style={styles.tabBadgeDot} />}
+          </View>
+          <Text style={[styles.tabText, tab === 'map' && styles.tabTextActive]}>
+            Map{alerts.length > 0 ? ` (${alerts.length})` : ''}
           </Text>
         </TouchableOpacity>
-        <TouchableOpacity onPress={() => setTab('incidents')} style={styles.tabItem}>
-          <Text style={[styles.tabText, tab === 'incidents' && styles.tabActiveAmber]}>
-            Clusters ({incidents.length})
-          </Text>
+
+        <TouchableOpacity onPress={() => setTab('contacts')} style={styles.tabItem}>
+          <Ionicons
+            name={tab === 'contacts' ? 'people' : 'people-outline'}
+            size={21}
+            color={tab === 'contacts' ? '#EF4444' : '#94A3B8'}
+          />
+          <Text style={[styles.tabText, tab === 'contacts' && styles.tabTextActive]}>Contacts</Text>
         </TouchableOpacity>
-        <TouchableOpacity onPress={() => setTab('sim')} style={styles.tabItem}>
-          <Text style={[styles.tabText, tab === 'sim' && styles.tabActivePurple]}>Sim / User</Text>
+
+        <TouchableOpacity onPress={() => setTab('profile')} style={styles.tabItem}>
+          <Ionicons
+            name={tab === 'profile' ? 'person' : 'person-outline'}
+            size={21}
+            color={tab === 'profile' ? '#EF4444' : '#94A3B8'}
+          />
+          <Text style={[styles.tabText, tab === 'profile' && styles.tabTextActive]}>Profile</Text>
         </TouchableOpacity>
       </View>
+
+      {!wsConnected && (
+        <View style={styles.offlineStrip}>
+          <Text style={styles.offlineStripText}>
+            {offlineSimulated ? 'Offline SIM SMS Mode' : 'Connecting to realtime server...'}
+          </Text>
+        </View>
+      )}
     </SafeAreaView>
   );
 }
@@ -357,98 +408,102 @@ export default function App() {
 const styles = StyleSheet.create({
   safe: {
     flex: 1,
-    backgroundColor: '#020617',
+    backgroundColor: '#F8FAFC',
     paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight ?? 28) : 0,
   },
-  loginContainer: { padding: 18, gap: 14, paddingBottom: 40 },
-  brandTag: { color: '#fca5a5', fontWeight: '800', fontSize: 11, letterSpacing: 1 },
-  brandTitle: { color: '#ffffff', fontWeight: '900', fontSize: 28 },
-  brandSub: { color: '#94a3b8', fontSize: 13 },
-  card: {
-    backgroundColor: '#0f172a',
+  loginContainer: { padding: 20, gap: 16, paddingBottom: 40 },
+  logoHeader: { flexDirection: 'row', alignItems: 'center', gap: 14, paddingTop: 10 },
+  logoShield: {
+    width: 56,
+    height: 56,
     borderRadius: 16,
+    backgroundColor: '#EF4444',
+    alignItems: 'center',
+    justifyContent: 'center',
+    elevation: 4,
+  },
+  brandTitle: { color: '#0F172A', fontWeight: '900', fontSize: 24 },
+  brandSub: { color: '#64748B', fontSize: 13, marginTop: 2 },
+  card: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 18,
     padding: 16,
     borderWidth: 1,
-    borderColor: '#1e293b',
+    borderColor: '#E2E8F0',
     gap: 10,
   },
-  label: { color: '#cbd5e1', fontSize: 12, fontWeight: '700' },
-  sectionTitle: { color: '#ffffff', fontSize: 15, fontWeight: '800' },
-  mutedText: { color: '#94a3b8', fontSize: 12 },
+  label: { color: '#334155', fontSize: 12, fontWeight: '700' },
+  sectionTitle: { color: '#0F172A', fontSize: 14, fontWeight: '800' },
+  mutedText: { color: '#64748B', fontSize: 12 },
   input: {
-    backgroundColor: '#020617',
+    backgroundColor: '#F8FAFC',
     borderWidth: 1,
-    borderColor: '#334155',
-    borderRadius: 10,
+    borderColor: '#CBD5E1',
+    borderRadius: 12,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    color: '#ffffff',
+    color: '#0F172A',
     fontSize: 14,
   },
   testConnBtn: {
-    backgroundColor: '#1e293b',
+    backgroundColor: '#FEF2F2',
     borderRadius: 10,
     paddingVertical: 10,
     alignItems: 'center',
   },
-  testConnText: { color: '#38bdf8', fontWeight: '700', fontSize: 12 },
+  testConnText: { color: '#EF4444', fontWeight: '700', fontSize: 12 },
   loginBtn: {
-    backgroundColor: '#dc2626',
+    backgroundColor: '#EF4444',
     borderRadius: 12,
     paddingVertical: 13,
     alignItems: 'center',
     marginTop: 4,
   },
-  loginBtnText: { color: '#ffffff', fontWeight: '900', fontSize: 14 },
+  loginBtnText: { color: '#FFFFFF', fontWeight: '900', fontSize: 14 },
   demoRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: '#020617',
+    backgroundColor: '#F8FAFC',
     borderRadius: 12,
     padding: 12,
     borderWidth: 1,
-    borderColor: '#1e293b',
+    borderColor: '#E2E8F0',
   },
-  demoName: { color: '#ffffff', fontWeight: '800', fontSize: 14 },
+  demoName: { color: '#0F172A', fontWeight: '800', fontSize: 14 },
   roleTag: {
-    color: '#e2e8f0',
-    backgroundColor: '#1e293b',
+    color: '#DC2626',
+    backgroundColor: '#FEE2E2',
     paddingHorizontal: 8,
     paddingVertical: 4,
     borderRadius: 6,
     fontSize: 10,
     fontWeight: '800',
   },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: '#1e293b',
-    backgroundColor: '#090d16',
-  },
-  headerTitle: { color: '#ffffff', fontWeight: '900', fontSize: 15 },
-  headerSub: { color: '#34d399', fontSize: 11, fontWeight: '700', marginTop: 2 },
-  logoutBtn: {
-    backgroundColor: '#1e293b',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 8,
-  },
-  logoutText: { color: '#cbd5e1', fontSize: 12, fontWeight: '700' },
   tabBar: {
     flexDirection: 'row',
     borderTopWidth: 1,
-    borderTopColor: '#1e293b',
-    backgroundColor: '#090d16',
+    borderTopColor: '#E2E8F0',
+    backgroundColor: '#FFFFFF',
+    paddingBottom: 6,
+    paddingTop: 8,
   },
-  tabItem: { flex: 1, paddingVertical: 14, alignItems: 'center' },
-  tabText: { color: '#94a3b8', fontSize: 12, fontWeight: '800' },
-  tabActiveRed: { color: '#f87171' },
-  tabActiveBlue: { color: '#60a5fa' },
-  tabActiveAmber: { color: '#fbbf24' },
-  tabActivePurple: { color: '#c084fc' },
+  tabItem: { flex: 1, alignItems: 'center', gap: 3 },
+  tabText: { color: '#94A3B8', fontSize: 11, fontWeight: '700' },
+  tabTextActive: { color: '#EF4444' },
+  tabBadgeDot: {
+    position: 'absolute',
+    top: -1,
+    right: -4,
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#EF4444',
+  },
+  offlineStrip: {
+    backgroundColor: '#FEF3C7',
+    paddingVertical: 3,
+    alignItems: 'center',
+  },
+  offlineStripText: { fontSize: 10, fontWeight: '700', color: '#92400E' },
 });

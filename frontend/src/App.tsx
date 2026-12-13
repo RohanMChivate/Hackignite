@@ -147,6 +147,30 @@ export default function App() {
       }
     );
 
+    socket.on('sos:activated', () => {
+      showToast('SOS Activated — Primary responders notified');
+      void refreshAll();
+    });
+    socket.on('sos:escalated', () => {
+      showToast('SOS Escalated to secondary contacts');
+      void refreshAll();
+    });
+    socket.on('sos:status_changed', (p: { status?: string }) => {
+      if (p?.status) showToast(`SOS Status updated: ${p.status}`);
+      void refreshAll();
+    });
+    socket.on('sos:alert_received', (p: { tier?: string }) => {
+      showToast(
+        p?.tier === 'secondary'
+          ? 'ESCALATED SOS ALERT — Secondary access unlocked!'
+          : 'URGENT SOS ALERT received!'
+      );
+      void refreshAll();
+    });
+    socket.on('sos:revoked', () => void refreshAll());
+    socket.on('system:reset', () => void refreshAll());
+    socket.on('incident:updated', () => void refreshAll());
+
     socket.on('telemetry:update', () => {
       void refreshAll();
     });

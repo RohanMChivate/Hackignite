@@ -9,7 +9,13 @@ export type SosStatus =
   | 'RESOLVED'
   | 'CANCELLED';
 
-export type ResponderActionStatus = 'NOTIFIED' | 'ACKNOWLEDGED' | 'EN_ROUTE' | 'RESOLVED';
+export type ResponderActionStatus =
+  | 'NOTIFIED'
+  | 'ACKNOWLEDGED'
+  | 'EN_ROUTE'
+  | 'ARRIVED'
+  | 'RELEASED'
+  | 'RESOLVED';
 
 export interface UserProfile {
   id: string;
@@ -28,6 +34,7 @@ export interface DemoAccount {
   fullName: string;
   role: UserRole;
   avatarColor: string;
+  phone?: string;
 }
 
 export interface TrustedContact {
@@ -53,8 +60,6 @@ export interface TelemetryPoint {
   lat: number;
   lng: number;
   batteryPct: number;
-  speedMps: number;
-  headingDeg: number;
   recordedAt: string;
 }
 
@@ -82,20 +87,11 @@ export interface IncidentSummary {
   status?: string;
 }
 
-export interface DispatchLogEntry {
-  targetName: string;
-  phone: string;
-  tier: 'primary' | 'secondary';
-  channel: 'SMS' | 'CALL';
-  status: 'SENT' | 'FAILED' | 'SKIPPED';
-  providerSid: string | null;
-  detail: string;
-}
-
 export interface CitizenSosSession {
   id: string;
   userId: string;
   incidentId: string | null;
+  incidentCode: string | null;
   incident: IncidentSummary | null;
   status: SosStatus;
   triggerSource: string;
@@ -107,11 +103,8 @@ export interface CitizenSosSession {
   lastLat: number | null;
   lastLng: number | null;
   lastBattery: number | null;
-  lastSpeedMps: number | null;
-  lastHeadingDeg: number | null;
   offlineSmsPayload: string | null;
   createdAt: string;
-  dispatchLogs?: DispatchLogEntry[];
   trajectory: TelemetryPoint[];
   responders: SessionResponder[];
 }
@@ -131,11 +124,10 @@ export interface ResponderAlert {
   lastLat: number | null;
   lastLng: number | null;
   lastBattery: number | null;
-  lastSpeedMps: number | null;
   distanceMeters: number | null;
   etaSeconds: number | null;
   createdAt: string;
-  incident: IncidentSummary | null;
+  incidentCode: string | null;
   trajectory: TelemetryPoint[];
 }
 
@@ -147,7 +139,7 @@ export interface IncidentClusterView {
   radiusMeters: number;
   activeAlertCount: number;
   status: string;
-  authorizedAlerts: Array<{
+  authorizedAlerts?: Array<{
     sessionId: string;
     userId: string;
     userName: string;
@@ -158,14 +150,21 @@ export interface IncidentClusterView {
     lng: number | null;
     batteryPct: number | null;
   }>;
-  redactedAlertCount: number;
+  redactedAlertCount?: number;
 }
 
 export interface SafeJourney {
   id: string;
   destinationLabel: string;
-  durationSeconds: number;
-  dueAt: string;
-  status: 'ACTIVE' | 'CHECKED_IN' | 'TRIGGERED_SOS' | 'CANCELLED';
-  triggeredSessionId?: string | null;
+  expectedMinutes: number;
+  expiresAt: string;
+  status: 'ACTIVE' | 'COMPLETED' | 'EXPIRED_SOS' | 'CANCELLED';
+}
+
+export interface MedicalProfile {
+  bloodGroup: string;
+  allergies: string;
+  medicalConditions: string;
+  emergencyContact: string;
+  degreeSubtitle: string;
 }

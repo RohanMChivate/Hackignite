@@ -22,7 +22,7 @@ export function detectDefaultServerUrl(): string {
       return `http://${host}:4000`;
     }
   }
-  return 'https://bumpy-results-raise.loca.lt';
+  return 'http://10.184.206.66:4000';
 }
 
 export async function apiFetch<T>(
@@ -55,6 +55,96 @@ export function createScopedSocket(baseUrl: string, token: string): Socket {
     transports: ['websocket', 'polling'],
     extraHeaders: { 'bypass-tunnel-reminder': 'true' },
   });
+}
+
+function normalizeActiveSession(raw: Record<string, unknown> | null): CitizenSosSession | null {
+  if (!raw) return null;
+  const rawTelemetry = (raw.telemetry as Array<Record<string, unknown>> | undefined) ?? [];
+  const rawAssigns = (raw.assignments as Array<Record<string, unknown>> | undefined) ?? [];
+
+  return {
+    id: String(raw.id),
+    userId: String(raw.user_id ?? raw.userId ?? ''),
+    incidentId: (raw.incident_id as string | null) ?? null,
+    incidentCode: (raw.incident_code as string | null) ?? null,
+    incident: null,
+    status: raw.status as CitizenSosSession['status'],
+    triggerSource: String(raw.trigger_source ?? raw.triggerSource ?? 'MANUAL'),
+    escalationTimeoutSec: Number(raw.escalation_timeout_sec ?? raw.escalationTimeoutSec ?? 20),
+    armingExpiresAt: String(raw.arming_expires_at ?? raw.armingExpiresAt ?? new Date().toISOString()),
+    escalateAt: (raw.escalate_at as string | null) ?? (raw.escalateAt as string | null) ?? null,
+    escalatedAt: (raw.escalated_at as string | null) ?? (raw.escalatedAt as string | null) ?? null,
+    sharingStoppedAt: (raw.sharing_stopped_at as string | null) ?? null,
+    lastLat: (raw.last_lat as number | null) ?? (raw.lastLat as number | null) ?? null,
+    lastLng: (raw.last_lng as number | null) ?? (raw.lastLng as number | null) ?? null,
+    lastBattery: (raw.last_battery_pct as number | null) ?? (raw.lastBattery as number | null) ?? null,
+    offlineSmsPayload: (raw.offlineSmsPayload as string | null) ?? null,
+    createdAt: String(raw.created_at ?? raw.createdAt ?? new Date().toISOString()),
+    trajectory: rawTelemetry.map((t) => ({
+      lat: Number(t.lat),
+      lng: Number(t.lng),
+      batteryPct: Number(t.battery_pct ?? t.batteryPct ?? 80),
+      recordedAt: String(t.recorded_at ?? t.recordedAt ?? new Date().toISOString()),
+    })),
+    responders: rawAssigns.map((a) => ({
+      id: String(a.id),
+      responderUserId: String(a.responder_user_id ?? a.responderUserId ?? ''),
+      tierNotified: (a.tier ?? a.tierNotified ?? 'primary') as 'primary' | 'secondary',
+      status: a.status as CitizenSosSession['responders'][number]['status'],
+      distanceMeters: (a.distanceMeters as number | null) ?? null,
+      etaSeconds: (a.etaSeconds as number | null) ?? null,
+      responderLat: (a.last_lat as number | null) ?? (a.responderLat as number | null) ?? null,
+      responderLng: (a.last_lng as number | null) ?? (a.responderLng as number | null) ?? null,
+      fullName: String(a.full_name ?? a.fullName ?? 'Responder'),
+      phone: String(a.phone ?? ''),
+      avatarColor: String(a.avatar_color ?? a.avatarColor ?? '#3b82f6'),
+    })),
+  };
+}
+
+function normalizeResponderAlerts(rows: Array<Record<string, unknown>>): ResponderAlert[] {
+  return rows.map((r) => {
+    const rawTelemetry = (r.telemetry as Array<Record<string, unknown>> | undefined) ?? [];
+    const status = String(r.sessionStatus ?? r.status ?? 'ACTIVE') as ResponderAlert['status'];
+    const isSharingLive = ['ACTIVE', 'ESCALATED', 'ACKNOWLEDGED', 'EN_ROUTE'].includes(status);
+    return {
+      sessionId: String(r.sessionId),
+      userId: String(r.citizenId ?? r.userId ?? ''),
+      ownerName: String(r.citizenName ?? r.ownerName ?? 'Citizen'),
+      ownerPhone: String(r.citizenPhone ?? r.ownerPhone ?? ''),
+      ownerColor: String(r.citizenAvatarColor ?? r.ownerColor ?? '#ef4444'),
+      myTier: (r.assignmentTier ?? r.myTier ?? 'primary') as 'primary' | 'secondary',
+      status,
+      assignmentStatus: String(r.assignmentStatus ?? 'NOTIFIED') as ResponderAlert['assignmentStatus'],
+      triggerSource: String(r.triggerSource ?? 'MANUAL'),
+      escalatedAt: (r.escalatedAt as string | null) ?? null,
+      isSharingLive,
+      lastLat: (r.lastLat as number | null) ?? null,
+      lastLng: (r.lastLng as number | null) ?? null,
+      lastBattery: (r.lastBatteryPct as number | null) ?? (r.lastBattery as number | null) ?? null,
+      distanceMeters: (r.distanceMeters as number | null) ?? null,
+      etaSeconds: (r.etaSeconds as number | null) ?? null,
+      createdAt: String(r.createdAt ?? new Date().toISOString()),
+      incidentCode: (r.incidentCode as string | null) ?? null,
+      trajectory: rawTelemetry.map((t) => ({
+        lat: Number(t.lat),
+        lng: Number(t.lng),
+        batteryPct: Number(t.battery_pct ?? t.batteryPct ?? 80),
+        recordedAt: String(t.recorded_at ?? t.recordedAt ?? new Date().toISOString()),
+      })),
+    };
+  });
+}
+
+function normalizeJourney(raw: Record<string, unknown> | null): SafeJourney | null {
+  if (!raw) return null;
+  return {
+    id: String(raw.id),
+    destinationLabel: String(raw.destination_label ?? raw.destinationLabel ?? 'Destination'),
+    expectedMinutes: Number(raw.expected_minutes ?? raw.expectedMinutes ?? 15),
+    expiresAt: String(raw.expires_at ?? raw.expiresAt ?? new Date().toISOString()),
+    status: String(raw.status ?? 'ACTIVE') as SafeJourney['status'],
+  };
 }
 
 export const mobileApi = {
@@ -112,8 +202,15 @@ export const mobileApi = {
   deleteExternalContact: (baseUrl: string, token: string, id: string) =>
     apiFetch(baseUrl, `/api/external-contacts/${id}`, { method: 'DELETE' }, token),
 
-  getMyActiveSos: (baseUrl: string, token: string) =>
-    apiFetch<{ session: CitizenSosSession | null }>(baseUrl, '/api/sos/my-active', {}, token),
+  getMyActiveSos: async (baseUrl: string, token: string) => {
+    const res = await apiFetch<{ session: Record<string, unknown> | null }>(
+      baseUrl,
+      '/api/sos/my-active',
+      {},
+      token
+    );
+    return { session: normalizeActiveSession(res.session) };
+  },
 
   triggerSos: (
     baseUrl: string,
@@ -149,7 +246,7 @@ export const mobileApi = {
       headingDeg?: number;
     }
   ) =>
-    apiFetch<{ ok: boolean; offlineSmsPayload: string }>(
+    apiFetch<{ ok: boolean }>(
       baseUrl,
       `/api/sos/${sessionId}/telemetry`,
       { method: 'POST', body: JSON.stringify(payload) },
@@ -159,49 +256,67 @@ export const mobileApi = {
   stopSharingSos: (baseUrl: string, token: string, sessionId: string) =>
     apiFetch(baseUrl, `/api/sos/${sessionId}/stop-sharing`, { method: 'POST' }, token),
 
-  getResponderAlerts: (baseUrl: string, token: string) =>
-    apiFetch<{ alerts: ResponderAlert[] }>(baseUrl, '/api/responder/alerts', {}, token),
+  getResponderAlerts: async (baseUrl: string, token: string) => {
+    const res = await apiFetch<{ alerts: Array<Record<string, unknown>> }>(
+      baseUrl,
+      '/api/responder/alerts',
+      {},
+      token
+    );
+    return { alerts: normalizeResponderAlerts(res.alerts || []) };
+  },
 
   updateResponderStatus: (
     baseUrl: string,
     token: string,
     sessionId: string,
-    payload: {
-      status: 'ACKNOWLEDGED' | 'EN_ROUTE' | 'RESOLVED';
-      responderLat?: number;
-      responderLng?: number;
-    }
-  ) =>
-    apiFetch(
+    status: 'ACKNOWLEDGED' | 'EN_ROUTE' | 'RESOLVED'
+  ) => {
+    const action =
+      status === 'ACKNOWLEDGED'
+        ? 'acknowledge'
+        : status === 'EN_ROUTE'
+        ? 'en_route'
+        : 'resolve';
+    return apiFetch(
       baseUrl,
-      `/api/responder/alerts/${sessionId}/status`,
-      { method: 'POST', body: JSON.stringify(payload) },
+      `/api/responder/alerts/${sessionId}/action`,
+      { method: 'POST', body: JSON.stringify({ action }) },
       token
-    ),
+    );
+  },
 
   getIncidents: (baseUrl: string, token: string) =>
     apiFetch<{ incidents: IncidentClusterView[] }>(baseUrl, '/api/incidents', {}, token),
 
-  getActiveJourney: (baseUrl: string, token: string) =>
-    apiFetch<{ journey: SafeJourney | null }>(baseUrl, '/api/journeys/active', {}, token),
+  getActiveJourney: async (baseUrl: string, token: string) => {
+    const res = await apiFetch<{ journey: Record<string, unknown> | null }>(
+      baseUrl,
+      '/api/journeys/active',
+      {},
+      token
+    );
+    return { journey: normalizeJourney(res.journey) };
+  },
 
-  startJourney: (
+  startJourney: async (
     baseUrl: string,
     token: string,
     payload: {
       destinationLabel: string;
-      durationSeconds: number;
+      expectedMinutes: number;
       lat: number;
       lng: number;
-      batteryPct: number;
     }
-  ) =>
-    apiFetch<{ journey: SafeJourney }>(
+  ) => {
+    const res = await apiFetch<{ journey: Record<string, unknown> }>(
       baseUrl,
       '/api/journeys',
       { method: 'POST', body: JSON.stringify(payload) },
       token
-    ),
+    );
+    return { journey: normalizeJourney(res.journey)! };
+  },
 
   checkInJourney: (baseUrl: string, token: string, journeyId: string) =>
     apiFetch(baseUrl, `/api/journeys/${journeyId}/check-in`, { method: 'POST' }, token),
